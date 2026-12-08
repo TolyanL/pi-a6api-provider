@@ -3,7 +3,7 @@
  *
  * ```json
  * {
- *   "baseUrl": "https://api.a6api.vip/v1",
+ *   "baseUrl": "https://a6api666.top/v1",
  *   "failover": true,
  *   "hidden": ["some-model"],
  *   "models": {

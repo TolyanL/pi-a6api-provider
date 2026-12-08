@@ -5,7 +5,7 @@
  * lists them under `data.api_info` — the same "API 地址 / 线路" block the site
  * shows — and the catalog snapshot stores that answer, so the list survives an
  * offline start. Every base URL here ends with `/v1`: the gateway publishes
- * roots (`https://api.a6api.vip`) and the request paths are appended to it.
+ * roots (`https://a6api666.top`) and the request paths are appended to it.
  *
  * A switch is remembered in `~/.pi/agent/a6api-endpoint.json`, keyed by the
  * primary it was made against, so editing `baseUrl` in `a6api.json` retires a
@@ -19,7 +19,7 @@ import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { asArray, asBoolean, asNumber, asRecord, asString } from "./json.ts";
 
-export const DEFAULT_BASE_URL = "https://api.a6api.vip/v1";
+export const DEFAULT_BASE_URL = "https://a6api666.top/v1";
 
 /** Unreachable answers in a row before the endpoint is rotated. */
 export const FAILOVER_AFTER = 3;
@@ -35,10 +35,21 @@ export const PROBE_TIMEOUT_MS = 5_000;
 export const KNOWN_ENDPOINTS = ["https://cf.a6api.net/v1"];
 
 /**
- * Image and video edges. They front the same gateway but exist for direct media
- * links, so a chat request must never be routed there.
+ * Image and video edge (`route: 图片/视频`). It fronts the same gateway but
+ * exists for direct media links, so a chat request must never go there; the
+ * filter below keeps it out of the failover candidates by host as well as by
+ * the published route name.
  */
+export const MEDIA_BASE_URL = "https://media.a6api.net/v1";
+
+/** Route, note or host of an image/video edge. */
 const MEDIA_EDGE = /图片|视频|media|(?:^|[^a-z])image(?:[^a-z]|$)|(?:^|[^a-z])video(?:[^a-z]|$)/i;
+
+/** Is this edge the image/video one, by host or by its published route? */
+function isMediaEdge(url: string, route?: string, note?: string): boolean {
+	if (endpointHost(url) === endpointHost(MEDIA_BASE_URL)) return true;
+	return MEDIA_EDGE.test([route, note, url].filter(Boolean).join(" "));
+}
 
 export interface GatewayEndpoint {
 	url: string;
@@ -87,7 +98,7 @@ export function parseGatewayEndpoints(status: unknown): GatewayEndpoint[] {
 		if (!url || seen.has(url)) continue;
 		const route = asString(entry?.route);
 		const note = asString(entry?.description);
-		if (MEDIA_EDGE.test([route, note, url].filter(Boolean).join(" "))) continue;
+		if (isMediaEdge(url, route, note)) continue;
 		seen.add(url);
 		endpoints.push({ url, route, note });
 	}

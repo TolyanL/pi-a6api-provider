@@ -99,7 +99,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 
 ```json
 {
-  "baseUrl": "https://api.a6api.vip/v1",
+  "baseUrl": "https://a6api666.top/v1",
   "hidden": ["some-model"],
   "models": {
     "gpt-5.2": {
@@ -115,7 +115,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 
 | Key | Meaning |
 | --- | --- |
-| `baseUrl` | Primary endpoint, e.g. a mirror gateway (`https://api.a6api.vip/v1`); the default |
+| `baseUrl` | Primary endpoint, e.g. a mirror gateway (`https://a6api666.top/v1`); the default |
 | `failover` | Rotate to the next edge when requests cannot reach the gateway. Default: `true` |
 | `failoverAfter` | Unreachable answers in a row before rotating. Default: `3` |
 | `hidden` | Ids that are never registered with Pi |
@@ -131,17 +131,17 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 
 ## Gateway edges and failover
 
-A6API serves one gateway from several edges. They are not in the documentation — the documentation lists only `https://api.a6api.vip` — but the site's "API 地址 / 线路" block reads them from the public `GET /api/status`:
+A6API serves one gateway from several edges. They are not in the documentation — it names only the site — but the site's "API 地址 / 线路" block reads them from the public `GET /api/status`:
 
 ```json
 {"data": {"api_info": [
-  {"route": "CDN全球节点", "url": "https://api.a6api.vip", "description": "路线自动选择"},
+  {"route": "CDN全球节点", "url": "https://a6api666.top", "description": "路线自动选择"},
   {"route": "CF 线路",     "url": "https://cf.a6api.net",  "description": "CF 优选线路"},
   {"route": "图片/视频",   "url": "https://media.a6api.net", "description": "推荐图片/视频优先使用直链"}
 ]}}
 ```
 
-The catalog refresh fetches that list together with the models and pricing and stores it in the snapshot, so the edges are known even offline. `media.a6api.net` is skipped: it is the image/video edge, meant for direct media links, so chat requests never go there. `cf.a6api.net` is built in as a fallback for a fresh install whose primary is already dead. Every URL is normalized to a base ending in `/v1`.
+The catalog refresh fetches that list together with the models and pricing and stores it in the snapshot, so the edges are known even offline. `media.a6api.net` is skipped: it is the image/video edge, meant for direct media links, so chat requests never go there — `MEDIA_BASE_URL` in `endpoints.ts` names it, and the filter matches both its host and the `图片/视频` route label. `cf.a6api.net` is built in as a fallback for a fresh install whose primary is already dead. Every URL is normalized to a base ending in `/v1`.
 
 Failover keeps a counter of **unreachable** answers — transport failures, dropped streams, 5xx — as reported by Pi's own `isRetryableAssistantError` plus a filter that removes answers proving the edge is alive: `401`/`403`, `429`, quota, billing and context-overflow errors never rotate the endpoint. When the counter reaches `failoverAfter` (3 by default), the provider walks the edge list:
 

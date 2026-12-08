@@ -314,18 +314,18 @@ check("prettyName qwen", catalog.prettyName("qwen3.8-max"), "Qwen3.8 Max");
 
 // ─── model definition ────────────────────────────────────────────────
 {
-	const model = catalog.toModel(gpt, "https://api.a6api.vip/v1");
+	const model = catalog.toModel(gpt, "https://a6api666.top/v1");
 	check("provider/api", [model.provider, model.api], ["a6api", "openai-completions"]);
-	check("base url", model.baseUrl, "https://api.a6api.vip/v1");
+	check("base url", model.baseUrl, "https://a6api666.top/v1");
 	check("cost with tiers", [model.cost.input, model.cost.tiers.length], [1, 1]);
 	check("max_tokens field for the gateway", model.compat.maxTokensField, "max_tokens");
 	check("reasoning effort off by default", model.compat.supportsReasoningEffort, false);
 	check("image input for vision models", model.input, ["text", "image"]);
 
-	const textOnly = catalog.toModel(byId.get("pricing-only-model"), "https://api.a6api.vip/v1");
+	const textOnly = catalog.toModel(byId.get("pricing-only-model"), "https://a6api666.top/v1");
 	check("text-only input", textOnly.input, ["text"]);
 
-	const claudeModel = catalog.toModel(claude, "https://api.a6api.vip/v1");
+	const claudeModel = catalog.toModel(claude, "https://a6api666.top/v1");
 	check("detail labels a config override", info.describeLines(claude).join("\n").includes("(a6api.json)"), true);
 	check("config compat wins", claudeModel.compat.supportsReasoningEffort, true);
 	check("config compat keeps gateway defaults", claudeModel.compat.maxTokensField, "max_tokens");
@@ -384,12 +384,12 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 	contains("unknown price note", unknown, "no pricing entry");
 
 	const summary = info.summaryLines(joined.models, {
-		baseUrl: "https://api.a6api.vip/v1",
+		baseUrl: "https://a6api666.top/v1",
 		version: joined.version,
 		groupRatio: joined.groupRatio,
 		fetchedAt: Date.now() - 60000,
 	}).join("\n");
-	contains("summary provider", summary, "A6API · https://api.a6api.vip/v1");
+	contains("summary provider", summary, "A6API · https://a6api666.top/v1");
 	contains("summary counts", summary, "chat 4");
 	contains("summary version", summary, "v a42d372ccf0b");
 }
@@ -440,8 +440,8 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 
 // ─── gateway edges ───────────────────────────────────────────────────
 {
-	check("root base url gets /v1", endpoints.withV1("https://api.a6api.vip"), "https://api.a6api.vip/v1");
-	check("a trailing slash is dropped", endpoints.withV1("https://api.a6api.vip/v1/"), "https://api.a6api.vip/v1");
+	check("root base url gets /v1", endpoints.withV1("https://a6api666.top"), "https://a6api666.top/v1");
+	check("a trailing slash is dropped", endpoints.withV1("https://a6api666.top/v1/"), "https://a6api666.top/v1");
 	check("query and hash are dropped", endpoints.withV1("https://h.example/v1?a=1#b"), "https://h.example/v1");
 	check("a plain path keeps /v1", endpoints.withV1("https://proxy.example.com/openai"), "https://proxy.example.com/openai/v1");
 	check("non-http schemes are refused", endpoints.withV1("ftp://h.example"), undefined);
@@ -450,7 +450,7 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 
 	const discovered = endpoints.parseGatewayEndpoints(payloads.status);
 	check("api_info is parsed", discovered.map((entry) => entry.url), [
-		"https://api.a6api.vip/v1",
+		"https://a6api666.top/v1",
 		"https://cf.a6api.net/v1",
 	]);
 	check(
@@ -463,27 +463,32 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 		endpoints.parseGatewayEndpoints({ api_info: [{ url: "https://edge.example", route: "视频", description: "直链" }] }),
 		[],
 	);
+	check(
+		"the media edge is known by host, not only by its route name",
+		endpoints.parseGatewayEndpoints({ api_info: [{ url: endpoints.MEDIA_BASE_URL }] }),
+		[],
+	);
 	check("edge routes are kept", discovered[1].route, "CF 线路");
 	check(
 		"a bare body works too",
-		endpoints.parseGatewayEndpoints({ api_info: [{ url: "https://api.a6api.vip" }] }).map((entry) => entry.url),
-		["https://api.a6api.vip/v1"],
+		endpoints.parseGatewayEndpoints({ api_info: [{ url: "https://a6api666.top" }] }).map((entry) => entry.url),
+		["https://a6api666.top/v1"],
 	);
 	check("garbage status yields nothing", endpoints.parseGatewayEndpoints({ data: { api_info: 5 } }), []);
 	check("null status yields nothing", endpoints.parseGatewayEndpoints(null), []);
 
-	const candidates = endpoints.endpointCandidates("https://api.a6api.vip/v1", discovered);
+	const candidates = endpoints.endpointCandidates("https://a6api666.top/v1", discovered);
 	check("primary first, no duplicates", candidates.map((entry) => entry.url), [
-		"https://api.a6api.vip/v1",
+		"https://a6api666.top/v1",
 		"https://cf.a6api.net/v1",
 	]);
 	check(
 		"the built-in edge stands in when api_info is empty",
-		endpoints.endpointCandidates("https://api.a6api.vip/v1", []).map((entry) => entry.url),
-		["https://api.a6api.vip/v1", "https://cf.a6api.net/v1"],
+		endpoints.endpointCandidates("https://a6api666.top/v1", []).map((entry) => entry.url),
+		["https://a6api666.top/v1", "https://cf.a6api.net/v1"],
 	);
 	check("rotation starts after the active edge", endpoints.rotationFrom(candidates, "https://cf.a6api.net/v1").map((entry) => entry.url), [
-		"https://api.a6api.vip/v1",
+		"https://a6api666.top/v1",
 	]);
 	check("rotation skips an unknown active edge", endpoints.rotationFrom(candidates, "https://elsewhere.example/v1").length, 2);
 	check("host helper", endpoints.endpointHost("https://cf.a6api.net/v1"), "cf.a6api.net");
@@ -509,14 +514,14 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 	check("state path sits in the agent dir", endpoints.endpointStatePath(), join(TEST_AGENT, "a6api-endpoint.json"));
 	endpoints.writeEndpointState({
 		baseUrl: "https://cf.a6api.net/v1",
-		primary: "https://api.a6api.vip/v1",
+		primary: "https://a6api666.top/v1",
 		since: 1234,
 		reason: "failover after 3 unreachable requests",
 	});
 	endpoints.refreshEndpointState();
 	check("state round-trips", endpoints.readEndpointState(), {
 		baseUrl: "https://cf.a6api.net/v1",
-		primary: "https://api.a6api.vip/v1",
+		primary: "https://a6api666.top/v1",
 		since: 1234,
 		reason: "failover after 3 unreachable requests",
 	});
@@ -527,29 +532,29 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 		"https://other.example/v1",
 	);
 	endpoints.clearEndpointState();
-	check("reset forgets the switch", config.resolveBaseUrl(userConfig), "https://api.a6api.vip/v1");
+	check("reset forgets the switch", config.resolveBaseUrl(userConfig), "https://a6api666.top/v1");
 
 	// Failover switches are declared in a6api.json.
 	const previousConfigPath = process.env.PI_A6API_CONFIG;
 	process.env.PI_A6API_CONFIG = join(TEST_AGENT, "failover-config.json");
 	writeFileSync(
 		process.env.PI_A6API_CONFIG,
-		JSON.stringify({ baseUrl: "https://api.a6api.vip", failover: false, failoverAfter: 5 }),
+		JSON.stringify({ baseUrl: "https://a6api666.top", failover: false, failoverAfter: 5 }),
 	);
 	const tuned = config.loadConfig();
 	check("failover can be turned off", tuned.failover, false);
 	check("failoverAfter is parsed", tuned.failoverAfter, 5);
-	check("the primary is normalized", config.primaryBaseUrl(tuned), "https://api.a6api.vip/v1");
+	check("the primary is normalized", config.primaryBaseUrl(tuned), "https://a6api666.top/v1");
 	process.env.PI_A6API_CONFIG = previousConfigPath;
 
 	// Probe = the public status endpoint answering.
 	const originalFetch = globalThis.fetch;
 	globalThis.fetch = async (url) => {
-		check("probe hits /api/status", String(url), "https://api.a6api.vip/api/status");
+		check("probe hits /api/status", String(url), "https://a6api666.top/api/status");
 		return new Response("{}", { status: 200 });
 	};
 	try {
-		check("a live edge probes true", await endpoints.probeEndpoint("https://api.a6api.vip/v1", 1000), true);
+		check("a live edge probes true", await endpoints.probeEndpoint("https://a6api666.top/v1", 1000), true);
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
@@ -557,7 +562,7 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 		throw new Error("fetch failed");
 	};
 	try {
-		check("a dead edge probes false", await endpoints.probeEndpoint("https://api.a6api.vip/v1", 1000), false);
+		check("a dead edge probes false", await endpoints.probeEndpoint("https://a6api666.top/v1", 1000), false);
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
@@ -659,7 +664,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	check("one provider registered", providers.length, 1);
 	const provider = providers[0];
 	check("provider id", provider.id, "a6api");
-	check("provider base url", provider.baseUrl, "https://api.a6api.vip/v1");
+	check("provider base url", provider.baseUrl, "https://a6api666.top/v1");
 	check("provider lists chat models only", provider.getModels().length, 4);
 	check("registered model ids", provider.getModels().map((model) => model.id), [
 		"gpt-5.2",
@@ -704,9 +709,9 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		globalThis.fetch = originalFetch;
 	}
 	check("model, pricing and status endpoints are requested", requested.sort(), [
-		"https://api.a6api.vip/api/pricing",
-		"https://api.a6api.vip/api/status",
-		"https://api.a6api.vip/v1/models",
+		"https://a6api666.top/api/pricing",
+		"https://a6api666.top/api/status",
+		"https://a6api666.top/v1/models",
 	]);
 	check("network refresh publishes chat models", provider.getModels().map((model) => model.id), [
 		"gpt-5.2",
@@ -735,7 +740,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		publish,
 		...overrides,
 	});
-	const chatEntry = catalog.toModel(joined.models.find((model) => model.id === "gpt-5.2"), "https://api.a6api.vip/v1");
+	const chatEntry = catalog.toModel(joined.models.find((model) => model.id === "gpt-5.2"), "https://a6api666.top/v1");
 	const storedChat = { ...chatEntry, id: "stored-chat" };
 	const storedImage = { ...chatEntry, id: "stored-image", type: "image" };
 	const stored = { models: [storedChat, storedImage], checkedAt: Date.now() };
@@ -941,13 +946,13 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		await fail();
 		await fail();
 		check("no switch before the third failure", providers.length, 1);
-		check("still on the primary after two failures", config.resolveBaseUrl(userConfig), "https://api.a6api.vip/v1");
+		check("still on the primary after two failures", config.resolveBaseUrl(userConfig), "https://a6api666.top/v1");
 
 		await fail();
 		ok("third failure switches the edge", await waitFor(() => providers.length > 1));
 		check("the next edge in api_info is used", providers.at(-1).baseUrl, "https://cf.a6api.net/v1");
 		check("the switch is remembered", endpoints.readEndpointState()?.baseUrl, "https://cf.a6api.net/v1");
-		check("the state names the primary it left", endpoints.readEndpointState()?.primary, "https://api.a6api.vip/v1");
+		check("the state names the primary it left", endpoints.readEndpointState()?.primary, "https://a6api666.top/v1");
 		ok("the switch is announced", await waitFor(() => noticeText().includes("switched to cf.a6api.net")));
 		check("the catalog is refetched from the new edge", requested.some((url) => url.startsWith("https://cf.a6api.net/v1/models")), true);
 		check("the live provider follows the new edge", liveProvider().baseUrl, "https://cf.a6api.net/v1");
@@ -973,7 +978,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 			status: {
 				data: {
 					api_info: [
-						{ url: "https://api.a6api.vip", route: "CDN全球节点", description: "路线自动选择" },
+						{ url: "https://a6api666.top", route: "CDN全球节点", description: "路线自动选择" },
 						{ url: "https://cf.a6api.net", route: "CF 线路", description: "CF 优选线路" },
 						{ url: "https://edge.example", route: "备用线路", description: "直连" },
 					],
@@ -1009,7 +1014,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		await fail();
 		await fail();
 		await fail();
-		ok("the rotation ends on the edge it started from", await waitFor(() => providers.at(-1)?.baseUrl === "https://api.a6api.vip/v1"));
+		ok("the rotation ends on the edge it started from", await waitFor(() => providers.at(-1)?.baseUrl === "https://a6api666.top/v1"));
 		contains("an exhausted rotation is reported", noticeText(), "no edge answered");
 		check("an exhausted rotation leaves no state", endpoints.readEndpointState(), undefined);
 	} finally {
@@ -1021,7 +1026,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	try {
 		await commands.get("a6api").handler("endpoint", ctx);
 		const listed = noticeText();
-		contains("endpoint lists the primary", listed, "api.a6api.vip");
+		contains("endpoint lists the primary", listed, "a6api666.top");
 		contains("endpoint lists the CF edge", listed, "cf.a6api.net");
 		contains("endpoint marks the primary", listed, "[primary, active]");
 
@@ -1031,8 +1036,8 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 
 		await commands.get("a6api").handler("endpoint reset", ctx);
 		check("reset forgets the switch", endpoints.readEndpointState(), undefined);
-		check("reset re-registers the primary", providers.at(-1).baseUrl, "https://api.a6api.vip/v1");
-		check("reset returns the effective url", config.resolveBaseUrl(config.loadConfig()), "https://api.a6api.vip/v1");
+		check("reset re-registers the primary", providers.at(-1).baseUrl, "https://a6api666.top/v1");
+		check("reset returns the effective url", config.resolveBaseUrl(config.loadConfig()), "https://a6api666.top/v1");
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
@@ -1051,7 +1056,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		endpoints.refreshEndpointState();
 		endpoints.writeEndpointState({
 			baseUrl: "https://cf.a6api.net/v1",
-			primary: "https://api.a6api.vip/v1",
+			primary: "https://a6api666.top/v1",
 			since: Date.now(),
 			reason: "failover after 3 unreachable requests",
 		});
@@ -1059,14 +1064,14 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		check("the remembered edge registers first", auto.providers.at(-1).baseUrl, "https://cf.a6api.net/v1");
 		await auto.handlers.get("session_start")[0]({ type: "session_start" }, makeCtx());
 		ok("a live primary retires the failover", await waitFor(() => endpoints.readEndpointState() === undefined));
-		check("the primary is registered again", auto.providers.at(-1).baseUrl, "https://api.a6api.vip/v1");
+		check("the primary is registered again", auto.providers.at(-1).baseUrl, "https://a6api666.top/v1");
 
 		// A pin is the user's choice, so the startup probe must leave it alone.
 		endpoints.clearEndpointState();
 		endpoints.refreshEndpointState();
 		endpoints.writeEndpointState({
 			baseUrl: "https://cf.a6api.net/v1",
-			primary: "https://api.a6api.vip/v1",
+			primary: "https://a6api666.top/v1",
 			since: Date.now(),
 			reason: "manual switch",
 			manual: true,
