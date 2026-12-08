@@ -8,7 +8,7 @@ An [A6API](https://a6api.vip) provider and model browser for [Pi](https://pi.dev
 The extension does two things:
 
 1. **Provider `a6api`** with a catalog discovered from the gateway, so its models appear in `/model`, `Ctrl+P` and `/models` like a built-in provider, with real prices in the footer and in `/session`.
-2. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, vendor, gateway groups, and per-call prices for image/video models.
+2. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, thinking levels, vendor, gateway groups, and per-call prices for image/video models.
 
 ## Features
 
@@ -16,6 +16,7 @@ The extension does two things:
 - **Real prices** — the gateway's ratios are converted to USD per million tokens (input, output, cache read/write, long-context tiers), and Pi's own cost accounting uses those numbers.
 - **Model browser** — `/a6api` with fuzzy filtering, sort order by name / cheapest / largest context, and a detail pane that names the source of every limit.
 - **Context estimates** — windows and output limits come from Pi's own vendor catalogs (or a sibling model), then the gateway's long-context floor, then a small family table.
+- **Thinking levels** — `reasoning_effort` per model, with the level map taken from Pi's catalog: `xhigh`/`max` where the upstream has them, the right wire format per family (OpenAI, zai, deepseek, …), and none at all for models the catalog cannot describe.
 - **Offline-safe catalog** — the raw payload is snapshotted to `~/.pi/agent/a6api-catalog.json`; on a failed refresh the newer of that snapshot and Pi's persisted catalog is used.
 - **Per-model overrides** — `a6api.json` can fix a context window, an output limit, prices, capability flags, or hide a model entirely.
 - **Edge failover** — the gateway publishes its edges in `GET /api/status` (`api_info`); after three unreachable requests in a row the provider moves to the next edge, remembers it, and returns to the primary once it answers again.
