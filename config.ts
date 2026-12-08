@@ -10,7 +10,7 @@
  *     "gpt-5.2": {
  *       "contextWindow": 400000,
  *       "maxTokens": 128000,
- *       "compat": { "supportsReasoningEffort": true }
+ *       "thinkingLevels": { "minimal": null, "low": "low", "high": "high", "max": "max" }
  *     }
  *   }
  * }
@@ -27,7 +27,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { OpenAICompletionsCompat } from "@earendil-works/pi-ai";
+import type { OpenAICompletionsCompat, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_BASE_URL, readEndpointState, withV1 } from "./endpoints.ts";
 import { asBoolean, asNumber, asRecord, asString, positiveInt, stringList } from "./json.ts";
@@ -43,6 +43,13 @@ export interface ModelOverride {
 	vision?: boolean;
 	/** Hide the model from the picker and from pi's model list. */
 	hidden?: boolean;
+	/**
+	 * Thinking levels this model accepts, overriding the catalog. A string is the
+	 * effort value sent to the gateway, `null` hides the level, and a level left
+	 * out keeps the provider default. Naming levels is what enables reasoning
+	 * effort on the wire; `off` can only be hidden, never given a value.
+	 */
+	thinkingLevels?: ThinkingLevelMap;
 	cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
 	compat?: OpenAICompletionsCompat;
 }
@@ -81,6 +88,29 @@ function parseCost(raw: unknown): ModelOverride["cost"] | undefined {
 	return Object.keys(parsed).length > 0 ? parsed : undefined;
 }
 
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * `null` hides a level, a string is the effort value sent to the gateway.
+ * `off` accepts only `null`: pi omits the field rather than send a value meant
+ * for another host's contract.
+ */
+function parseThinkingLevels(raw: unknown): ThinkingLevelMap | undefined {
+	const levels = asRecord(raw);
+	if (!levels) return undefined;
+	const parsed: ThinkingLevelMap = {};
+	for (const level of THINKING_LEVELS) {
+		const value = levels[level];
+		if (value === null) parsed[level] = null;
+		else if (level === "off") continue;
+		else {
+			const text = asString(value);
+			if (text !== undefined) parsed[level] = text;
+		}
+	}
+	return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
 function parseOverride(raw: unknown): ModelOverride | undefined {
 	const entry = asRecord(raw);
 	if (!entry) return undefined;
@@ -91,6 +121,7 @@ function parseOverride(raw: unknown): ModelOverride | undefined {
 	const reasoning = asBoolean(entry.reasoning);
 	const vision = asBoolean(entry.vision);
 	const hidden = asBoolean(entry.hidden);
+	const thinkingLevels = parseThinkingLevels(entry.thinkingLevels);
 	const cost = parseCost(entry.cost);
 	const compat = asRecord(entry.compat);
 	if (name !== undefined) override.name = name;
@@ -99,6 +130,7 @@ function parseOverride(raw: unknown): ModelOverride | undefined {
 	if (reasoning !== undefined) override.reasoning = reasoning;
 	if (vision !== undefined) override.vision = vision;
 	if (hidden !== undefined) override.hidden = hidden;
+	if (thinkingLevels !== undefined) override.thinkingLevels = thinkingLevels;
 	if (cost !== undefined) override.cost = cost;
 	if (compat !== undefined) override.compat = compat as OpenAICompletionsCompat;
 	return Object.keys(override).length > 0 ? override : undefined;

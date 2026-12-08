@@ -86,6 +86,7 @@ const info = await jiti.import(`${here}/info.ts`);
 const picker = await jiti.import(`${here}/picker.ts`);
 const textView = await jiti.import(`${here}/text-view.ts`);
 const piTui = await jiti.import(`${PI_TUI_ROOT}/dist/index.js`);
+const piAi = await jiti.import(`${PI_AI_ROOT}/dist/index.js`);
 const extension = await jiti.import(`${here}/index.ts`, { default: true });
 
 let failures = 0;
@@ -319,7 +320,8 @@ check("prettyName qwen", catalog.prettyName("qwen3.8-max"), "Qwen3.8 Max");
 	check("base url", model.baseUrl, "https://a6api666.top/v1");
 	check("cost with tiers", [model.cost.input, model.cost.tiers.length], [1, 1]);
 	check("max_tokens field for the gateway", model.compat.maxTokensField, "max_tokens");
-	check("reasoning effort off by default", model.compat.supportsReasoningEffort, false);
+	check("no levels from the stub resolver", model.compat.supportsReasoningEffort, false);
+	check("no level map without a catalog entry", model.thinkingLevelMap, undefined);
 	check("image input for vision models", model.input, ["text", "image"]);
 
 	const textOnly = catalog.toModel(byId.get("pricing-only-model"), "https://a6api666.top/v1");
@@ -331,7 +333,158 @@ check("prettyName qwen", catalog.prettyName("qwen3.8-max"), "Qwen3.8 Max");
 	check("config compat keeps gateway defaults", claudeModel.compat.maxTokensField, "max_tokens");
 }
 
+// ─── thinking levels ─────────────────────────────────────────────────
+// Real pi catalog data: the stub resolver would hide the actual behaviour.
+{
+	const deepseek = estimate.vendorCatalogThinking("deepseek-v4.1-flash");
+	ok("deepseek levels found in a pi catalog", deepseek?.levels !== undefined);
+	check("deepseek can reach max", deepseek?.levels?.max, "max");
+	check("deepseek hides medium", deepseek?.levels?.medium, null);
+	check("a mapped off is dropped, not forwarded", deepseek?.levels?.off, undefined);
+	check("a dropped off leaves every level pi shows", Object.keys(deepseek?.levels ?? {}), ["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+	const claude = estimate.vendorCatalogThinking("claude-sonnet-5");
+	check("claude levels come from anthropic", claude?.source, "anthropic");
+	check("claude offers xhigh", claude?.levels?.xhigh, "xhigh");
+
+	// Levels are never extrapolated from a sibling: `minimax-m4` has no entry.
+	check("no levels for an unknown model", estimate.vendorCatalogThinking("minimax-m4"), undefined);
+	// gpt-4o is in the catalog and reasons not at all.
+	check("gpt-4o reasons not", estimate.vendorCatalogThinking("gpt-4o"), undefined);
+
+	const profile = {
+		limits: { contextWindow: 300_000, maxTokens: 64_000 },
+		exact: true,
+		source: "deepseek",
+		thinking: {
+			reasoning: true,
+			levels: { minimal: null, medium: null, high: "high", max: "max" },
+			source: "deepseek",
+		},
+	};
+	const joined = catalog.parseCatalog(payloads, {
+		config: { hidden: [], models: {} },
+		resolveLimits: (id) => (id === "gpt-5.2" ? profile : undefined),
+	});
+	const entry = joined.models.find((model) => model.id === "gpt-5.2");
+	check("levels land on the catalog entry", entry.thinkingLevels, { minimal: null, medium: null, high: "high", max: "max" });
+	check("level source recorded", [entry.levels, entry.levelsFrom], ["catalog", "deepseek"]);
+
+	const model = catalog.toModel(entry, "https://a6api666.top/v1");
+	check("catalog levels enable reasoning effort", model.compat.supportsReasoningEffort, true);
+	check("a bare effort needs a wire format", model.compat.thinkingFormat, "openai");
+	check("pi offers the mapped levels", piAi.getSupportedThinkingLevels(model), ["off", "low", "high", "max"]);
+	// Nothing in the catalog caps `high` below the model: minimal is unmapped, not hidden.
+	check("an unmapped level stays available", piAi.clampThinkingLevel(model, "xhigh"), "max");
+	// A level the map never mentions is opt-in for pi, so the detail pane hides it too.
+	lacks("the detail line omits an unmapped xhigh", info.levelsLabel(entry), "xhigh");
+	contains("the detail line lists the mapped levels", info.levelsLabel(entry), "off, low, high, max");
+
+	// A zai model must keep its own thinking format, not a bare OpenAI effort.
+	const zai = catalog.parseCatalog(payloads, {
+		config: { hidden: [], models: {} },
+		resolveLimits: (id) =>
+			id === "gpt-5.2"
+				? {
+						...profile,
+						thinking: {
+							reasoning: true,
+							levels: { off: null, low: "low", high: "high", max: "max" },
+							format: { thinkingFormat: "zai" },
+							source: "zai",
+						},
+					}
+				: undefined,
+	});
+	const zaiModel = catalog.toModel(zai.models.find((m) => m.id === "gpt-5.2"), "https://a6api666.top/v1");
+	check("the catalog's thinking format wins", zaiModel.compat.thinkingFormat, "zai");
+	check("the gateway max_tokens default survives", zaiModel.compat.maxTokensField, "max_tokens");
+}
+
+// ─── config: thinking levels ─────────────────────────────────────────
+{
+	const path = `${TEST_AGENT}/levels.json`;
+	writeFileSync(
+		path,
+		JSON.stringify({
+			models: {
+				"gpt-5.2": { thinkingLevels: { low: "low", medium: null, high: "high", max: "max", off: "none" } },
+				"glm-5.3": { thinkingLevels: { nope: "x" } },
+			},
+		}),
+	);
+	process.env.PI_A6API_CONFIG = path;
+	const parsed = config.loadConfig();
+	check("levels parsed, null kept", parsed.models["gpt-5.2"].thinkingLevels, {
+		low: "low",
+		medium: null,
+		high: "high",
+		max: "max",
+	});
+	check("an unknown level is dropped", parsed.models["glm-5.3"], undefined);
+
+	const withConfig = catalog.parseCatalog(payloads, {
+		config: parsed,
+		resolveLimits: () => ({
+			limits: { contextWindow: 300_000, maxTokens: 64_000 },
+			exact: true,
+			source: "openai",
+			thinking: { reasoning: true, levels: { minimal: "minimal", high: "high" }, format: { thinkingFormat: "zai" }, source: "openai" },
+		}),
+	});
+	const entry = withConfig.models.find((model) => model.id === "gpt-5.2");
+	check("config levels replace catalog levels entirely", entry.thinkingLevels, {
+		low: "low",
+		medium: null,
+		high: "high",
+		max: "max",
+	});
+	check("config levels are labelled as such", entry.levels, "config");
+	check("config levels leave no catalog provider", entry.levelsFrom, undefined);
+	const model = catalog.toModel(entry, "https://a6api666.top/v1");
+	check("config levels enable reasoning effort", model.compat.supportsReasoningEffort, true);
+	check("config levels use a bare effort format", model.compat.thinkingFormat, "openai");
+	process.env.PI_A6API_CONFIG = `${fixtures}/a6api-config.json`;
+}
+
 // ─── info ────────────────────────────────────────────────────────────
+// ─── info ────────────────────────────────────────────────────────────
+// The detail line must describe what pi actually offers, so it is compared with
+// pi's own level resolution instead of a hand-written list.
+{
+	const samples = [
+		{ reasoning: true, levels: { minimal: null, low: "low", medium: null, high: "high", max: "max" } },
+		{ reasoning: true, levels: { xhigh: "xhigh", max: "max" } },
+		{ reasoning: true, levels: { off: null, minimal: null, low: "low", high: "high", xhigh: null, max: "max" } },
+		{ reasoning: true, levels: {} },
+	];
+	for (const [index, sample] of samples.entries()) {
+		const model = catalog.toModel(
+			{
+				id: `sample-${index}`,
+				name: `Sample ${index}`,
+				kind: "chat",
+				endpoints: ["openai"],
+				reasoning: sample.reasoning,
+				vision: false,
+				contextWindow: 200_000,
+				maxTokens: 32_000,
+				limits: "estimate",
+				thinkingLevels: sample.levels,
+				levels: "catalog",
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tiers: [] },
+				hidden: false,
+			},
+			"https://a6api666.top/v1",
+		);
+		check(
+			`offered levels match pi (sample ${index})`,
+			info.offeredLevels(sample.levels),
+			piAi.getSupportedThinkingLevels(model),
+		);
+	}
+}
+
 check("formatUsd zero", info.formatUsd(0), "$0");
 check("formatUsd whole", info.formatUsd(1), "$1.00");
 check("formatUsd small", info.formatUsd(0.5), "$0.5");

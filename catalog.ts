@@ -18,11 +18,17 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
+import type { Model, OpenAICompletionsCompat, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_BASE_URL, type A6ApiConfig, loadConfig, resolveBaseUrl } from "./config.ts";
 import { type GatewayEndpoint, parseGatewayEndpoints } from "./endpoints.ts";
-import { estimateLimits, looksReasoning, looksVision, vendorCatalogLimits, type ResolvedLimits } from "./estimate.ts";
+import {
+	type ResolvedLimits,
+	estimateLimits,
+	looksReasoning,
+	looksVision,
+	vendorCatalogLimits,
+} from "./estimate.ts";
 import { asArray, asNumber, asRecord, asString, stringList } from "./json.ts";
 import {
 	type PricingCatalog,
@@ -60,6 +66,9 @@ export type LimitsSource = "config" | "catalog" | "pricing" | "estimate";
 /** Resolves limits from pi's built-in catalog for the model's vendor. */
 export type LimitsResolver = (id: string) => ResolvedLimits | undefined;
 
+/** Where thinking levels came from; shown in the info command. */
+export type LevelsSource = "config" | "catalog";
+
 export interface CatalogModel {
 	id: string;
 	name: string;
@@ -76,6 +85,18 @@ export interface CatalogModel {
 	limits: LimitsSource;
 	/** Context-window origin, with the pi catalog provider when it came from one. */
 	limitsFrom?: string;
+	/**
+	 * pi level → provider value, when a source knows it. Levels come from the
+	 * vendor catalog only; the gateway publishes nothing, so the config is the
+	 * way to correct an upstream that disagrees with pi's data.
+	 */
+	thinkingLevels?: ThinkingLevelMap;
+	/** Wire format the levels belong to, from the same catalog entry. */
+	format?: OpenAICompletionsCompat;
+	/** Where the levels came from. */
+	levels: LevelsSource;
+	/** pi catalog provider the levels were read from. */
+	levelsFrom?: string;
 	cost: PricingCost;
 	compat?: OpenAICompletionsCompat;
 	hidden: boolean;
@@ -217,6 +238,18 @@ function buildModel(
 	// Output caps never exceed the window, and the config wins over the catalog.
 	const maxTokens = Math.min(override.maxTokens ?? fallback.maxTokens, contextWindow);
 
+	// Thinking levels: the config is authoritative, the catalog fills the rest.
+	// An override that names levels describes them completely, so they are not
+	// merged with the catalog's: mixing two sources would offer levels the
+	// upstream does not have.
+	const profile = resolved?.thinking;
+	const thinkingLevels = override.thinkingLevels ?? profile?.levels;
+	const levels: LevelsSource = override.thinkingLevels ? "config" : "catalog";
+	// The format belongs to the entry the levels came from, not to the vendor
+	// catalog that supplied the window.
+	const format = override.thinkingLevels ? undefined : profile?.format;
+	const levelsFrom = override.thinkingLevels ? undefined : profile?.source;
+
 	const cost = price ? price.cost : zeroCost();
 
 	return {
@@ -226,12 +259,16 @@ function buildModel(
 		endpoints,
 		pricing: price,
 		vendor: price?.vendor,
-		reasoning: override.reasoning ?? looksReasoning(live.id),
+		reasoning: override.reasoning ?? profile?.reasoning ?? looksReasoning(live.id),
 		vision: override.vision ?? looksVision(live.id),
 		contextWindow,
 		maxTokens,
 		limits,
 		limitsFrom,
+		thinkingLevels,
+		format,
+		levels,
+		levelsFrom,
 		cost: override.cost ? applyCostOverride(cost, override.cost) : cost,
 		compat: override.compat,
 		hidden: override.hidden === true || config.hidden.includes(live.id),
@@ -267,20 +304,32 @@ export function chatModels(catalog: readonly CatalogModel[]): CatalogModel[] {
 	return catalog.filter((model) => model.kind === "chat" && !model.hidden);
 }
 
-/** Convert a catalog entry into a pi model definition. */
+/**
+ * Convert a catalog entry into a pi model definition.
+ *
+ * Reasoning effort needs three things together, and any of them alone is a lie
+ * to the picker: levels pi can offer (`thinkingLevels`), a wire format
+ * (`thinkingFormat`), and the effort field enabled on top of it.
+ */
 export function toModel(entry: CatalogModel, baseUrl = resolveBaseUrl(loadConfig())): Model<"openai-completions"> {
 	const compat: OpenAICompletionsCompat = {
 		// The gateway fans out to non-OpenAI upstreams, which reject
 		// `max_completion_tokens`; `max_tokens` is the common denominator.
 		maxTokensField: "max_tokens",
-		// Reasoning effort is not a gateway-level capability: sending it breaks the
-		// upstreams that do not know the field. Thinking content still streams in
-		// `reasoning_content`, and the config can opt a model in.
-		supportsReasoningEffort: false,
+		// The gateway itself does not interpret `reasoning_effort`: it forwards the
+		// field to whatever upstream the route picks. So the field is sent only for
+		// models a pi catalog describes levels for, and the vendor map of that
+		// catalog is trusted for the wire format too — `glm` must go out as zai
+		// thinking, not as a bare OpenAI effort. Models with no levels stay off:
+		// sending the field to an upstream that does not know it breaks the request.
+		// Thinking content still streams in `reasoning_content` either way.
+		supportsReasoningEffort: entry.thinkingLevels !== undefined,
+		...entry.format,
 		...entry.compat,
 	};
+	if (entry.thinkingLevels && compat.thinkingFormat === undefined) compat.thinkingFormat = "openai";
 
-	return {
+	const model: Model<"openai-completions"> = {
 		id: entry.id,
 		name: entry.name,
 		api: API,
@@ -299,6 +348,8 @@ export function toModel(entry: CatalogModel, baseUrl = resolveBaseUrl(loadConfig
 		maxTokens: entry.maxTokens,
 		compat,
 	};
+	if (entry.thinkingLevels) model.thinkingLevelMap = { ...entry.thinkingLevels };
+	return model;
 }
 
 // ─── In-memory catalog ───────────────────────────────────────────────

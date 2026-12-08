@@ -6,6 +6,7 @@
  */
 
 import { PROVIDER_NAME, chatModels, type CatalogModel, type ModelKind } from "./catalog.ts";
+import type { ModelThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { PricingCost, PricingEntry } from "./pricing.ts";
 
 // ─── Formatting ──────────────────────────────────────────────────────
@@ -89,6 +90,42 @@ function limitsSource(entry: CatalogModel): string {
 		default:
 			return entry.limitsFrom ? `pi catalog sibling${from}` : "family table";
 	}
+}
+
+/** Levels pi can offer for this model, in pi's own order. */
+const LEVEL_ORDER: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Levels pi will actually offer, mirroring `getSupportedThinkingLevels`: `null`
+ * hides a level, and `xhigh`/`max` are opt-in — they need a mapped value, so a
+ * level the catalog never mentions does not appear. The tests compare this with
+ * pi's own function, so the two cannot drift apart silently.
+ */
+export function offeredLevels(levels: ThinkingLevelMap): ModelThinkingLevel[] {
+	return LEVEL_ORDER.filter((level) => {
+		const mapped = levels[level];
+		if (mapped === null) return false;
+		if (level === "xhigh" || level === "max") return mapped !== undefined;
+		return true;
+	});
+}
+
+/**
+ * One line describing which levels pi offers and where they came from.
+ * The list is what the picker shows, not the raw map: a level the model does
+ * not map is not offered, so listing it would promise something pi hides.
+ */
+export function levelsLabel(entry: CatalogModel): string | undefined {
+	if (entry.kind !== "chat" || !entry.reasoning) return undefined;
+	const levels = entry.thinkingLevels;
+	if (!levels) return "not published: no pi catalog entry, model stays without levels";
+	const source =
+		entry.levels === "config" ? "a6api.json" : `pi catalog${entry.levelsFrom ? ` · ${entry.levelsFrom}` : ""}`;
+	const offered = offeredLevels(levels).map((level) => {
+		const value = levels[level];
+		return typeof value === "string" && value !== level ? `${level}→${value}` : level;
+	});
+	return `${offered.join(", ")} (${source})`;
 }
 
 function flagsLabel(entry: CatalogModel): string {
@@ -201,6 +238,8 @@ export function describeLines(model: CatalogModel): string[] {
 				`${formatTokens(model.contextWindow)} (${limitsSource(model)}) · output ${formatTokens(model.maxTokens)}`,
 			),
 		);
+		const levels = levelsLabel(model);
+		if (levels) lines.push(row("thinking", levels));
 		const tiers = tierLines(model.cost);
 		if (tiers.length > 0) lines.push(row("long ctx", tiers[0]?.trim() ?? ""));
 	}

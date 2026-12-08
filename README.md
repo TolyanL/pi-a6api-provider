@@ -107,7 +107,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
       "maxTokens": 128000,
       "reasoning": true,
       "vision": true,
-      "compat": { "supportsReasoningEffort": true }
+      "thinkingLevels": { "minimal": null, "low": "low", "high": "high", "max": "max" }
     }
   }
 }
@@ -123,6 +123,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 | `models.<id>.contextWindow` | Context window, overrides the estimate |
 | `models.<id>.maxTokens` | Output limit, clamped to the context window |
 | `models.<id>.reasoning` / `.vision` | Capability flags |
+| `models.<id>.thinkingLevels` | Levels pi offers, replacing the catalog's. A string is the `reasoning_effort` value sent, `null` hides the level, a missing level keeps the default. `off` accepts only `null` |
 | `models.<id>.cost` | USD per 1M tokens override (`input`, `output`, `cacheRead`, `cacheWrite`) |
 | `models.<id>.compat` | Extra `openai-completions` compatibility flags |
 | `models.<id>.hidden` | Hide just this model |
@@ -182,9 +183,29 @@ The gateway publishes **ratios**, not money. Its own model page converts them as
 
 So the values are not uniform: on the current catalog `claude-opus-4-8` is 1M, `gpt-5.4` is 272k, `gpt-5.2` is 400k, `grok-4.7` is 500k, `gemini-*` is 1M, `kimi-k3` is 1M, `longcat`/`step`/`hy` are 131k. The info command shows the source in the detail pane (`pi catalog · anthropic`, `pi catalog sibling · openai`, `gateway long-context tier`, `family table`, `a6api.json`) and marks the weak sources with `~` in the table. Override any model in `a6api.json` when the estimate is wrong for the upstream you route to.
 
-### Reasoning effort and request shape
+### Reasoning levels and request shape
 
-**Reasoning effort is off by default.** A gateway-level `reasoning_effort` breaks the upstreams that do not know the field; thinking content still streams through as `reasoning_content`. Opt in per model with `"compat": { "supportsReasoningEffort": true }`.
+**The gateway publishes no reasoning information at all** — `GET /v1/models` lists ids, `/api/pricing` carries ratios, and the dashboard endpoints that might describe capabilities need a web login. The levels therefore come from pi's own built-in catalog, the same data that supplies the context windows, but matched **strictly**: the same id, or the same id with a date stamp or variant suffix trimmed (`deepseek-v4.1-flash-1017` → `deepseek-v4.1-flash`). A sibling model's levels are never reused, because a neighbouring model's effort range says nothing about this one.
+
+The match is tried against every catalog, not only the owning vendor's: the host a model is listed under is still the same model. On the current gateway catalog 81 of 128 chat models get levels this way; the rest keep the plain `reasoning` flag, thinking still streams as `reasoning_content`, and no `reasoning_effort` is sent for them.
+
+A model with levels gets three things together: the level map (`thinkingLevels`), the wire format `thinkingFormat`, and `supportsReasoningEffort: true`. All three come from the catalog entry that supplied the levels — a `zai` model must go out as zai thinking, not as a bare OpenAI effort. Without levels the effort field stays off: the gateway forwards it to whatever upstream the route picks, and an upstream that does not know the field rejects the request.
+
+One value is deliberately dropped: a catalog's `off` string (`"none"`, `"off"`) belongs to that host's contract, so it is not forwarded — with no value pi sends nothing and the upstream keeps its own default. `null` is kept as-is, since it means the model cannot turn thinking off wherever it runs.
+
+`/a6api` shows what pi offers per model in the detail pane, with the catalog provider:
+
+```
+deepseek-v4.1-flash — DeepSeek V4.1 Flash
+  context   200k (pi catalog · deepseek) · output 65k
+  thinking  off, low, high, xhigh, max (pi catalog · huggingface)
+```
+
+Override any model in `a6api.json` when the upstream disagrees with pi's data. Naming levels there is what enables reasoning effort on the wire, and the override replaces the catalog's levels rather than merging with them.
+
+```json
+{ "models": { "gpt-5.2": { "thinkingLevels": { "low": "low", "high": "high", "max": "max" } } } }
+```
 
 Requests are sent with `max_tokens` (not `max_completion_tokens`), which every upstream behind the gateway accepts.
 
@@ -192,6 +213,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 
 - The first start after installation has no catalog until the refresh completes; offline without a snapshot, the provider lists no models.
 - Context windows and output limits are estimates — the gateway does not publish them, so the resolution chain above can be wrong for a newer or rarer model.
+- Thinking levels are inherited from pi's catalog, so they describe the upstream model, not the route: the gateway may serve a request from a provider that clamps or ignores `reasoning_effort`, and the extension cannot see which one answered.
 - Prices are `default`-group prices; a special-group token pays less, and the extension cannot see the group.
 - Image, video, and embedding models are browsable but not callable as the session model.
 - The browser is TUI-only; `/a6api list` and `/a6api <model>` still work as plain text elsewhere.
@@ -203,7 +225,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 | `index.ts` | Provider registration, catalog refresh, status, `/a6api` command |
 | `catalog.ts` | Join of both payloads, model definitions, snapshot |
 | `pricing.ts` | `GET /api/pricing` parsing and ratio → USD conversion |
-| `estimate.ts` | Family table for context/output limits, reasoning, vision |
+| `estimate.ts` | Family table for context/output limits, and the pi-catalog lookup for limits and thinking levels |
 | `config.ts` | `~/.pi/agent/a6api.json` and the effective endpoint |
 | `endpoints.ts` | `api_info` edges, failover state, unreachable classification |
 | `info.ts` | Summary, table, and detail text |
