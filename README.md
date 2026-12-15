@@ -5,11 +5,12 @@
 
 An [A6API](https://a6api.vip) provider and model browser for [Pi](https://pi.dev). A6API is an OpenAI-compatible model gateway — a new-api fork that fans out to OpenAI, Anthropic, Google, DeepSeek, Moonshot, Zhipu, Qwen, xAI, and others.
 
-The extension does three things:
+The extension adds provider support, image generation, and model browsing:
 
 1. **Provider `a6api`** with a catalog discovered from the gateway, so its models appear in `/model`, `Ctrl+P` and `/models` like a built-in provider, with real prices in the footer and in `/session`.
 2. **Provider `a6api-free`** for the free-token offer: active free models (currently `gpt-6.2-sol`) with a zero price, discovered from the public offer endpoint and served with your free key.
-3. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, thinking levels, vendor, gateway groups, and per-call prices for image/video models.
+3. **Image generation**: `generate_image` calls A6API's OpenAI Images endpoint and returns generated images directly to Pi.
+4. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, thinking levels, vendor, gateway groups, and per-call prices for image/video models.
 
 ## Features
 
@@ -95,7 +96,9 @@ The catalog snapshot is built by the first session (a background refresh at sess
 
 Picker keys: `↑↓` move, `⏎` use model, `esc` close, typing filters, `tab` cycles sort (name / cheapest / largest context), `ctrl+r` refreshes.
 
-Image, video, and embedding models are listed with their price but cannot be selected as the session model — the gateway bills them per call and serves them from `/v1/images/generations` or `/v1/videos`, which Pi does not drive.
+Image models are available through `generate_image`; video and embedding models remain browse-only. The image tool selects the only available model automatically, or lists available image model IDs and per-call prices when you have multiple. Choose an exact ID to generate one image. Optional `size` and `quality` parameters are passed to the model. The tool requests `b64_json` responses and downloads URL responses so Pi can display generated images inline, and uses the normal A6API key (`/login`, `A6API_API_KEY`, or `A6API_KEY`).
+
+For example, ask Pi to create a cinematic image of a red fox in a snowy pine forest. With more than one image model, run `generate_image` with your chosen model ID from the available-model list. Image generation makes a paid API request; the tool submits it once and never retries it automatically.
 
 The footer status shows the live price of the current model (`A6 $1.00/$5.00 200k`), or `A6F free · 100/day 400k` for the free provider, with `· check in` or `· limit reached` after the matching free-key error. Pi's own cost accounting uses the same numbers, so the session cost is A6API's price, not the upstream vendor's list price.
 
@@ -250,7 +253,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 - Context windows and output limits are estimates — the gateway does not publish them, so the resolution chain above can be wrong for a newer or rarer model.
 - Thinking levels are inherited from pi's catalog, so they describe the upstream model, not the route: the gateway may serve a request from a provider that clamps or ignores `reasoning_effort`, and the extension cannot see which one answered.
 - Prices are `default`-group prices; a special-group token pays less, and the extension cannot see the group.
-- Image, video, and embedding models are browsable but not callable as the session model.
+- Image, video, and embedding models cannot be selected as the session model; image models are callable through `generate_image`.
 - The daily free-token check-in is manual: without a website session the extension cannot check in for you, and it cannot read your own per-account usage counters — it shows the public offer limits and reacts to the gateway's free-key errors.
 - The browser is TUI-only; `/a6api list` and `/a6api <model>` still work as plain text elsewhere.
 
@@ -265,6 +268,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 | `config.ts` | `~/.pi/agent/a6api.json` and the effective endpoint |
 | `endpoints.ts` | `api_info` edges, failover state, unreachable classification |
 | `free.ts` | `GET /api/free-token/public` parsing, free offer snapshot, `a6api-free` model definitions |
+| `image.ts` | `generate_image` tool, image-model selection, and A6API Images requests |
 | `info.ts` | Summary, table, and detail text |
 | `picker.ts` | TUI model browser |
 | `text-view.ts` | Scrollable overlay for long command output |
@@ -275,7 +279,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 npm test    # node tests/a6api.test.mjs
 ```
 
-The harness loads the extension through Pi's own `jiti`, uses the fixture payloads in `tests/fixtures` instead of the network, and sandboxes the agent dir in `/tmp`. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the free offer payload and snapshot, the zero-priced `a6api-free` provider and its refresh, free-key error diagnostics, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
+The harness loads the extension through Pi's own `jiti`, uses fixture payloads and a stubbed fetch instead of the network, and sandboxes the agent dir in `/tmp`. Image-tool checks read `tests/fixtures/image-generation.json`; they never call an image model. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the free offer payload and snapshot, the zero-priced `a6api-free` provider and its refresh, free-key error diagnostics, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
 
 ## License
 

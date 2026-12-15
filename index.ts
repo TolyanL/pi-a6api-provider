@@ -80,6 +80,7 @@ import {
 import { describeLines, formatDuration, formatTokens, formatUsd, freeSummaryLines, summaryLines, tableLines } from "./info.ts";
 import { A6ApiPickerComponent } from "./picker.ts";
 import { TextViewComponent } from "./text-view.ts";
+import { registerImageTool } from "./image.ts";
 
 const STATUS_KEY = "pi-a6api";
 const CATALOG_REFRESH_TIMEOUT_MS = 8_000;
@@ -126,6 +127,7 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 	loadFreeFromDisk();
 	pi.registerProvider(buildProvider());
 	pi.registerProvider(buildFreeProvider());
+	registerImageTool(pi);
 	debug(`provider registered with ${loaded} models from ${snapshotPath()}`);
 
 	pi.on("session_start", async (_event, ctx) => {

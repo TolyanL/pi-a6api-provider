@@ -75,6 +75,8 @@ export interface CatalogModel {
 	kind: ModelKind;
 	/** Gateway endpoint types, e.g. `openai`, `image-generation`, `openai-video`. */
 	endpoints: string[];
+	/** True when the current key's live `/v1/models` response includes this model. */
+	gatewayAvailable: boolean;
 	/** Pricing block, or undefined when the gateway published no price for the id. */
 	pricing?: PricingEntry;
 	vendor?: string;
@@ -181,6 +183,7 @@ function classifyKind(id: string, endpoints: readonly string[], quota: QuotaKind
 interface LiveModel {
 	id: string;
 	endpoints: string[];
+	available: boolean;
 }
 
 function parseLiveModels(payload: unknown): LiveModel[] {
@@ -191,7 +194,7 @@ function parseLiveModels(payload: unknown): LiveModel[] {
 		const id = asString(entry?.id);
 		if (!id || seen.has(id)) continue;
 		seen.add(id);
-		models.push({ id, endpoints: stringList(entry?.supported_endpoint_types) });
+		models.push({ id, endpoints: stringList(entry?.supported_endpoint_types), available: true });
 	}
 	return models;
 }
@@ -259,6 +262,7 @@ function buildModel(
 		name: override.name ?? prettyName(live.id),
 		kind,
 		endpoints,
+		gatewayAvailable: live.available,
 		pricing: price,
 		vendor: price?.vendor,
 		reasoning: override.reasoning ?? profile?.reasoning ?? looksReasoning(live.id),
@@ -296,7 +300,7 @@ export function parseCatalog(payload: unknown, options: ParseOptions = {}): Cata
 	// still shows what the platform offers.
 	for (const id of pricing.entries.keys()) {
 		if (seen.has(id)) continue;
-		models.push(buildModel({ id, endpoints: [] }, pricing, config, resolveLimits));
+		models.push(buildModel({ id, endpoints: [], available: false }, pricing, config, resolveLimits));
 	}
 	return { models, version: pricing.version, groupRatio: pricing.groupRatio };
 }

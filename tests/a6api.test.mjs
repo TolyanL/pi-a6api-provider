@@ -53,6 +53,7 @@ const jiti = createJiti(import.meta.url, {
 		"@earendil-works/pi-ai": `${PI_AI_ROOT}/dist/index.js`,
 		"@earendil-works/pi-tui/": `${PI_TUI_ROOT}/dist/`,
 		"@earendil-works/pi-tui": `${PI_TUI_ROOT}/dist/index.js`,
+		typebox: join(PI, "..", "..", "typebox/build/index.mjs"),
 	},
 });
 
@@ -78,6 +79,7 @@ const payloads = {
 	pricing: JSON.parse(readFileSync(`${fixtures}/pricing.json`, "utf8")),
 	status: JSON.parse(readFileSync(`${fixtures}/status.json`, "utf8")),
 	free: JSON.parse(readFileSync(`${fixtures}/free.json`, "utf8")),
+	image: JSON.parse(readFileSync(`${fixtures}/image-generation.json`, "utf8")),
 };
 
 const catalog = await jiti.import(`${here}/catalog.ts`);
@@ -187,6 +189,8 @@ check("catalog joins both payloads", joined.models.length, 8);
 check("catalog version", joined.version, "a42d372ccf0b5dd13ecf71203521f9d2");
 check("chat kinds", joined.models.filter((model) => model.kind === "chat").length, 5);
 check("image kind", byId.get("gemini-3.1-flash-image").kind, "image");
+check("live image model is available to this key", byId.get("gemini-3.1-flash-image").gatewayAvailable, true);
+check("pricing-only model is unavailable to this key", byId.get("pricing-only-model").gatewayAvailable, false);
 check("video kind", byId.get("veo-3.1").kind, "video");
 check("embedding kind", byId.get("text-embedding-3-large").kind, "embedding");
 check("pricing-only model kept", byId.has("pricing-only-model"), true);
@@ -812,14 +816,16 @@ async function buildExt() {
 	const handlers = new Map();
 	const commands = new Map();
 	const providers = [];
+	const tools = new Map();
 	const pi = {
 		registerProvider: (provider, config) => providers.push(config ? { ...config } : provider),
+		registerTool: (definition) => tools.set(definition.name, definition),
 		registerCommand: (name, options) => commands.set(name, options),
 		setModel: async () => true,
 		on: (event, handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 	};
 	await extension(pi);
-	return { pi, handlers, commands, providers };
+	return { pi, handlers, commands, providers, tools };
 }
 
 /** Fixture-backed stand-in for the gateway, remembering every URL it saw. */
@@ -848,7 +854,7 @@ async function waitFor(predicate, timeoutMs = 2000) {
 	return predicate();
 }
 
-function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 400000, maxTokens: 128000 }, mode = "print" } = {}) {
+function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 400000, maxTokens: 128000 }, mode = "print", apiKey = "test-key" } = {}) {
 	const statuses = [];
 	const notices = [];
 	const refreshCalls = [];
@@ -869,6 +875,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 			},
 		},
 		modelRegistry: {
+			getProviderAuth: async () => (apiKey ? { auth: { apiKey, baseUrl: "https://a6api666.top/v1" } } : undefined),
 			find: (provider, id) => (provider === "a6api" ? { id, provider } : undefined),
 			refresh: async (options) => {
 				refreshCalls.push(options);
@@ -884,11 +891,12 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 
 {
 	// The factory registered a provider from the snapshot written above.
-	const { providers } = await buildExt();
+	const { providers, tools } = await buildExt();
 	check("two providers registered", providers.length, 2);
 	const provider = providers.find((entry) => entry.id === "a6api");
 	const freeProvider = providers.find((entry) => entry.id === "a6api-free");
 	ok("free provider registered next to the paid one", freeProvider !== undefined);
+	ok("image generation tool registered", tools.has("generate_image"));
 	check("free provider base url", freeProvider.baseUrl, "https://a6api666.top/v1");
 	check("provider id", provider.id, "a6api");
 	check("provider base url", provider.baseUrl, "https://a6api666.top/v1");
@@ -987,8 +995,165 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	free.writeFreeSnapshot(free.parseFreePublic(payloads.free));
 }
 
+// Image generation uses a stubbed HTTP layer and never contacts a model.
+{
+	const { tools } = await buildExt();
+	const tool = tools.get("generate_image");
+	const ctx = makeCtx();
+	const originalFetch = globalThis.fetch;
+	const requests = [];
+	const imageBytes = Buffer.from(payloads.image.data[0].b64_json, "base64");
+	globalThis.fetch = async (url, options) => {
+		const target = String(url);
+		const prompt = options?.body ? JSON.parse(options.body).prompt : "";
+		requests.push({ url: target, options });
+		if (target === "https://cdn.example/out.png") {
+			return new Response(imageBytes, { status: 200, headers: { "content-type": "image/png" } });
+		}
+		if (prompt === "error image") {
+			return new Response(JSON.stringify({ error: { code: "upstream_content_policy_reject", message: "blocked" } }), {
+				status: 400,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		if (prompt === "url image") {
+			return new Response(JSON.stringify({ data: [{ url: "https://cdn.example/out.png", revised_prompt: "Revised" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		if (prompt === "invalid image") {
+			return new Response(JSON.stringify({ data: [{ b64_json: "abc" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		return new Response(JSON.stringify(payloads.image), { status: 200, headers: { "content-type": "application/json" } });
+	};
+	const generationRequests = () => requests.filter((request) => request.url.endsWith("/images/generations"));
+	try {
+		const result = await tool.execute("image-test", { prompt: " A red apple ", size: "1024x1024", quality: "hd" }, undefined, undefined, ctx);
+		check("image request targets the generation endpoint", requests[0].url, "https://a6api666.top/v1/images/generations");
+		check("image request uses bearer authentication", requests[0].options.headers.Authorization, "Bearer test-key");
+		check("image request payload", JSON.parse(requests[0].options.body), {
+			model: "gemini-3.1-flash-image",
+			prompt: "A red apple",
+			n: 1,
+			response_format: "b64_json",
+			size: "1024x1024",
+			quality: "hd",
+		});
+		check("image result includes model-visible image bytes", result.content[1], { type: "image", data: payloads.image.data[0].b64_json, mimeType: "image/png" });
+		contains("image result names the selected model", result.content[0].text, "gemini-3.1-flash-image");
+		contains("image result includes the revised prompt", result.content[0].text, "A small red apple on a white table");
+		check("image result details avoid duplicating base64", "data" in result.details, false);
+
+		const urlResult = await tool.execute("image-url", { prompt: "url image" }, undefined, undefined, ctx);
+		const download = requests.find((request) => request.url === "https://cdn.example/out.png");
+		ok("a URL response is downloaded for inline display", urlResult.content[1]?.type === "image");
+		check("downloaded image keeps the original bytes", urlResult.content[1].data, imageBytes.toString("base64"));
+		check("downloaded image detects the MIME type", urlResult.content[1].mimeType, "image/png");
+		check("the download URL never receives the API key", download.options.headers.Authorization, undefined);
+
+		let errorMessage;
+		try {
+			await tool.execute("image-error", { prompt: "error image" }, undefined, undefined, ctx);
+		} catch (error) {
+			errorMessage = error.message;
+		}
+		contains("image API errors expose the gateway code", errorMessage, "upstream_content_policy_reject");
+		contains("image API errors expose the gateway message", errorMessage, "blocked");
+
+		let invalidMessage;
+		try {
+			await tool.execute("image-invalid", { prompt: "invalid image" }, undefined, undefined, ctx);
+		} catch (error) {
+			invalidMessage = error.message;
+		}
+		contains("invalid base64 image data is rejected", invalidMessage, "invalid or oversized base64");
+
+		const authCtx = makeCtx();
+		authCtx.modelRegistry.getProviderAuth = async () => ({
+			auth: { apiKey: "override-key", headers: { authorization: "old", "Content-Type": "text/plain", "X-Keep": "yes", "X-Drop": null } },
+		});
+		await tool.execute("image-headers", { prompt: "headers" }, undefined, undefined, authCtx);
+		const headerRequest = generationRequests().at(-1);
+		check("authorization header casing is preserved", headerRequest.options.headers.authorization, "Bearer override-key");
+		check("content type header casing is preserved", headerRequest.options.headers["Content-Type"], "application/json");
+		check("provider headers are kept", headerRequest.options.headers["X-Keep"], "yes");
+		check("null provider headers are dropped", "X-Drop" in headerRequest.options.headers, false);
+
+		for (const [label, prompt, expected] of [
+			["empty prompt", "   ", "cannot be empty"],
+			["unknown model", undefined, "Unknown or unavailable A6API image model"],
+		]) {
+			const countBefore = generationRequests().length;
+			try {
+				await tool.execute(label, { prompt: prompt ?? "A red apple", model: "missing-model" }, undefined, undefined, ctx);
+			} catch (error) {
+				contains(`${label} fails with a useful message`, error.message, expected);
+			}
+			check(`${label} makes no API request`, generationRequests().length, countBefore);
+		}
+
+		const imageBase = joined.models.find((model) => model.kind === "image");
+		catalog.setCatalog({
+			models: [
+				...joined.models,
+				{ ...imageBase, id: "dall-e-3", name: "DALL-E 3" },
+				{ ...imageBase, id: "unavailable-image", name: "Unavailable", gatewayAvailable: false },
+			],
+			groupRatio: 1,
+		});
+		const countBeforeSelection = generationRequests().length;
+		const selection = await tool.execute("image-list", { prompt: "A red apple" }, undefined, undefined, ctx);
+		contains("multiple image models require an explicit choice", selection.content[0].text, "Available A6API image models:");
+		contains("image choices show per-call prices", selection.content[0].text, "gemini-3.1-flash-image");
+		lacks("pricing-only image models are not offered", selection.content[0].text, "unavailable-image");
+		check("model selection does not submit a paid request", generationRequests().length, countBeforeSelection);
+		await tool.execute("image-select", { model: "gemini-3.1-flash-image", prompt: "An apple" }, undefined, undefined, ctx);
+		check("explicit model choice submits exactly once", generationRequests().length, countBeforeSelection + 1);
+		await tool.execute("image-select-again", { model: "gemini-3.1-flash-image", prompt: "One more apple" }, undefined, undefined, ctx);
+		check("generation never retries a paid request", generationRequests().length, countBeforeSelection + 2);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+	catalog.setCatalog(joined, Date.now() - 5000);
+
+	const { tools: emptyTools } = await buildExt();
+	const emptyTool = emptyTools.get("generate_image");
+	let unexpectedRequests = 0;
+	let emptyMessage;
+	globalThis.fetch = async () => {
+		unexpectedRequests += 1;
+		throw new Error("unexpected image request");
+	};
+	try {
+		catalog.setCatalog({ models: [], groupRatio: 1 });
+		try {
+			await emptyTool.execute("empty", { prompt: "A red apple" }, undefined, undefined, makeCtx({ apiKey: null }));
+		} catch (error) {
+			emptyMessage = error.message;
+		}
+		contains("missing image model explains the empty catalog", emptyMessage, "No image models are available");
+		check("missing image model must not request a credential", unexpectedRequests, 0);
+		catalog.setCatalog(joined, Date.now() - 5000);
+		let missingKeyMessage;
+		try {
+			await emptyTool.execute("missing-key", { prompt: "A red apple" }, undefined, undefined, makeCtx({ apiKey: null }));
+		} catch (error) {
+			missingKeyMessage = error.message;
+		}
+		contains("missing A6API key is explained", missingKeyMessage, "A6API API key is missing");
+		check("missing key makes no API request", unexpectedRequests, 0);
+	} finally {
+		globalThis.fetch = originalFetch;
+		catalog.setCatalog(joined, Date.now() - 5000);
+	}
+}
+
 // A failed refresh must keep the last known catalog: our snapshot if it is
-// newer, otherwise pi's models-store.json (`context.stored`).
+// newer, otherwise Pi's models-store.json (`context.stored`).
 {
 	const { providers } = await buildExt();
 	const provider = providers.find((entry) => entry.id === "a6api");
