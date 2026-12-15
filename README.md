@@ -98,6 +98,8 @@ Picker keys: `↑↓` move, `⏎` use model, `esc` close, typing filters, `tab` 
 
 Image models are available through `generate_image`; video and embedding models remain browse-only. The image tool selects the only available model automatically, or lists available image model IDs and per-call prices when you have multiple. Choose an exact ID to generate one image. Optional `size` and `quality` parameters are passed to OpenAI Images models; Gemini image models accept `aspect_ratio` (for example `16:9`) and `image_size` (`1K`, `2K`, `4K`, or model-dependent `8K`) through `google.image_config`. The tool requests `b64_json` responses and downloads URL responses (including ranged downloads for slow hosts) so Pi can display generated images inline, and uses the normal A6API key (`/login`, `A6API_API_KEY`, or `A6API_KEY`).
 
+Every generated image is also written to disk, `~/Pictures` by default, as `<YYYYMMDD-HHMMSS>-<model>.png` (the extension follows the real image format). Point it elsewhere with `imageDir` in `a6api.json` (`~` is expanded) or the `PI_A6API_IMAGE_DIR` environment variable, which wins over the config. A failed write never loses the image: it is still returned inline and the result says where it could not be saved.
+
 For example, ask Pi to create a cinematic image of a red fox in a snowy pine forest. With more than one image model, run `generate_image` with your chosen model ID from the available-model list. For Gemini image models, `nano-banana-3` accepts `aspect_ratio: "16:9"` and `image_size: "2K"`. Image generation makes a paid API request; the tool submits it once and never retries it automatically.
 
 The footer status shows the live price of the current model (`A6 $1.00/$5.00 200k`), or `A6F free · 100/day 400k` for the free provider, with `· check in` or `· limit reached` after the matching free-key error. Pi's own cost accounting uses the same numbers, so the session cost is A6API's price, not the upstream vendor's list price.
@@ -109,6 +111,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 ```json
 {
   "baseUrl": "https://a6api666.top/v1",
+  "imageDir": "~/Pictures",
   "hidden": ["some-model"],
   "models": {
     "gpt-5.2": {
@@ -127,6 +130,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 | `baseUrl` | Primary endpoint, e.g. a mirror gateway (`https://a6api666.top/v1`); the default |
 | `failover` | Rotate to the next edge when requests cannot reach the gateway. Default: `true` |
 | `failoverAfter` | Unreachable answers in a row before rotating. Default: `3` |
+| `imageDir` | Where `generate_image` saves files; `~` is expanded. Default: `~/Pictures` |
 | `hidden` | Ids that are never registered with Pi |
 | `models.<id>.name` | Display name |
 | `models.<id>.contextWindow` | Context window, overrides the estimate |
@@ -137,7 +141,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 | `models.<id>.compat` | Extra `openai-completions` compatibility flags |
 | `models.<id>.hidden` | Hide just this model |
 
-`A6API_CATALOG_TTL_MS` controls snapshot freshness (default one hour), `A6API_FREE_TTL_MS` the free offer snapshot (default 30 minutes), `A6API_PRICING_URL` points at a different pricing endpoint, `A6API_DEBUG=1` logs refresh and failover decisions to stderr, and `PI_A6API_CONFIG` relocates the config file (used by the tests).
+`A6API_CATALOG_TTL_MS` controls snapshot freshness (default one hour), `A6API_FREE_TTL_MS` the free offer snapshot (default 30 minutes), `A6API_PRICING_URL` points at a different pricing endpoint, `A6API_DEBUG=1` logs refresh and failover decisions to stderr, `PI_A6API_IMAGE_DIR` overrides `imageDir` for the image directory (used by the tests), and `PI_A6API_CONFIG` relocates the config file.
 
 ## Free tokens
 
@@ -269,6 +273,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 | `endpoints.ts` | `api_info` edges, failover state, unreachable classification |
 | `free.ts` | `GET /api/free-token/public` parsing, free offer snapshot, `a6api-free` model definitions |
 | `image.ts` | `generate_image` tool, model selection, and image request routing |
+| `image-store.ts` | Image directory resolution and saving generated files |
 | `image-client.ts` | Image HTTP requests, response validation, and ranged downloads |
 | `image-parse.ts` | Chat-completion image extraction |
 | `info.ts` | Summary, table, and detail text |
@@ -281,7 +286,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 npm test    # node tests/a6api.test.mjs
 ```
 
-The harness loads the extension through Pi's own `jiti`, uses fixture payloads and a stubbed fetch instead of the network, and sandboxes the agent dir in `/tmp`. Image-tool checks read `tests/fixtures/image-generation.json` and cover the Images endpoint, Gemini chat-completion responses, and ranged downloads; they never call an image model. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the free offer payload and snapshot, the zero-priced `a6api-free` provider and its refresh, free-key error diagnostics, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
+The harness loads the extension through Pi's own `jiti`, uses fixture payloads and a stubbed fetch instead of the network, and sandboxes the agent dir in `/tmp`. Image-tool checks read `tests/fixtures/image-generation.json` and cover the Images endpoint, Gemini chat-completion responses, ranged downloads, and saving into a temp `PI_A6API_IMAGE_DIR`; they never call an image model and never write into the real `~/Pictures`. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the free offer payload and snapshot, the zero-priced `a6api-free` provider and its refresh, free-key error diagnostics, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
 
 ## License
 

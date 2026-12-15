@@ -73,6 +73,8 @@ rmSync(TEST_AGENT, { recursive: true, force: true });
 mkdirSync(TEST_AGENT, { recursive: true });
 process.env.PI_CODING_AGENT_DIR = TEST_AGENT;
 process.env.PI_A6API_CONFIG = `${fixtures}/a6api-config.json`;
+// Never let a check write into the real Pictures directory.
+process.env.PI_A6API_IMAGE_DIR = `${TEST_AGENT}/pictures`;
 
 const payloads = {
 	models: JSON.parse(readFileSync(`${fixtures}/models.json`, "utf8")),
@@ -91,6 +93,7 @@ const estimate = await jiti.import(`${here}/estimate.ts`);
 const info = await jiti.import(`${here}/info.ts`);
 const picker = await jiti.import(`${here}/picker.ts`);
 const textView = await jiti.import(`${here}/text-view.ts`);
+const imageStore = await jiti.import(`${here}/image-store.ts`);
 const piTui = await jiti.import(`${PI_TUI_ROOT}/dist/index.js`);
 const piAi = await jiti.import(`${PI_AI_ROOT}/dist/index.js`);
 const extension = await jiti.import(`${here}/index.ts`, { default: true });
@@ -997,6 +1000,28 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 
 // Image generation uses a stubbed HTTP layer and never contacts a model.
 {
+	check("no imageDir in the fixture config", config.loadConfig().imageDir, undefined);
+	check(
+		"PI_A6API_IMAGE_DIR wins over the config",
+		imageStore.resolveImageDir({ hidden: [], models: {}, imageDir: "/tmp/config-dir" }),
+		`${TEST_AGENT}/pictures`,
+	);
+	const imageDirEnv = process.env.PI_A6API_IMAGE_DIR;
+	delete process.env.PI_A6API_IMAGE_DIR;
+	check("default image dir is $HOME/Pictures", imageStore.resolveImageDir({ hidden: [], models: {} }), join(process.env.HOME, "Pictures"));
+	check(
+		"a config imageDir expands the home shortcut",
+		imageStore.resolveImageDir({ hidden: [], models: {}, imageDir: "~/Pictures-test" }),
+		join(process.env.HOME, "Pictures-test"),
+	);
+	process.env.PI_A6API_IMAGE_DIR = imageDirEnv;
+	const dirConfigPath = `${TEST_AGENT}/image-dir.json`;
+	writeFileSync(dirConfigPath, JSON.stringify({ imageDir: "/tmp/from-config" }));
+	const previousDirConfig = process.env.PI_A6API_CONFIG;
+	process.env.PI_A6API_CONFIG = dirConfigPath;
+	check("a config imageDir is parsed", config.loadConfig().imageDir, "/tmp/from-config");
+	process.env.PI_A6API_CONFIG = previousDirConfig;
+
 	const { tools } = await buildExt();
 	const tool = tools.get("generate_image");
 	const ctx = makeCtx();
@@ -1066,6 +1091,24 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		contains("image result names the selected model", result.content[0].text, "gemini-3.1-flash-image");
 		contains("image result includes the revised prompt", result.content[0].text, "A small red apple on a white table");
 		check("image result details avoid duplicating base64", "data" in result.details, false);
+		ok("image is saved to disk", typeof result.details.path === "string" && existsSync(result.details.path));
+		ok("saved image stays inside the configured directory", result.details.path.startsWith(`${TEST_AGENT}/pictures/`));
+		check("saved file carries the PNG signature", readFileSync(result.details.path).subarray(0, 4).toString("hex"), "89504e47");
+		contains("result text names the saved path", result.content[0].text, result.details.path);
+
+		// A broken Pictures directory must not lose the generated image.
+		const blocker = `${TEST_AGENT}/not-a-dir`;
+		writeFileSync(blocker, "");
+		process.env.PI_A6API_IMAGE_DIR = `${blocker}/pictures`;
+		try {
+			const unsaved = await tool.execute("image-unsaved", { prompt: "A red apple" }, undefined, undefined, ctx);
+			check("a save failure leaves no path", unsaved.details.path, undefined);
+			ok("a save failure is reported", typeof unsaved.details.saveError === "string");
+			check("the image is still returned inline", unsaved.content[1]?.type, "image");
+			contains("result text explains the save failure", unsaved.content[0].text, "Not saved to disk");
+		} finally {
+			process.env.PI_A6API_IMAGE_DIR = `${TEST_AGENT}/pictures`;
+		}
 
 		const urlResult = await tool.execute("image-url", { prompt: "url image" }, undefined, undefined, ctx);
 		const download = requests.find((request) => request.url === "https://cdn.example/out.png");

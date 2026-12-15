@@ -5,6 +5,7 @@
  * {
  *   "baseUrl": "https://a6api666.top/v1",
  *   "failover": true,
+ *   "imageDir": "~/Pictures",
  *   "hidden": ["some-model"],
  *   "models": {
  *     "gpt-5.2": {
@@ -61,6 +62,8 @@ export interface A6ApiConfig {
 	failover?: boolean;
 	/** Unreachable answers in a row before rotating. Default: 3. */
 	failoverAfter?: number;
+	/** Where generated images are written; `~/Pictures` when unset. `PI_A6API_IMAGE_DIR` wins. */
+	imageDir?: string;
 	/** Ids that should never be registered, e.g. models the gateway lists but rejects. */
 	hidden: string[];
 	models: Record<string, ModelOverride>;
@@ -162,6 +165,7 @@ export function loadConfig(): A6ApiConfig {
 			baseUrl: asString(root.baseUrl),
 			failover: asBoolean(root.failover),
 			failoverAfter: positiveInt(root.failoverAfter),
+			imageDir: asString(root.imageDir),
 			hidden: stringList(root.hidden),
 			models,
 		};

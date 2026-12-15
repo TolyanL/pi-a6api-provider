@@ -7,11 +7,13 @@ import { pricePair } from "./info.ts";
 import {
 	buildImageHeaders,
 	downloadImage,
-	inlineImageFromData,
+	imageFromBase64,
 	requestImagePayload,
+	type GeneratedImage,
 	type ImageOptions,
 } from "./image-client.ts";
 import { extractChatImageRef } from "./image-parse.ts";
+import { saveImage } from "./image-store.ts";
 
 const IMAGE_TIMEOUT_MS = 300_000;
 const MAX_PROMPT_LENGTH = 10_000;
@@ -74,8 +76,8 @@ async function generateViaChat(
 		const text = asString(message?.content) ?? asString(message?.refusal);
 		throw new Error(`A6API returned no image in the chat response for ${model}${text ? `: ${text.slice(0, 400)}` : "."}`);
 	}
-	if (ref.kind === "url") return downloadImage(ref.url, model, undefined, signal, { route: "chat" });
-	return inlineImageFromData(model, ref.data, ref.mimeType, undefined, { route: "chat" });
+	if (ref.kind === "url") return downloadImage(ref.url, "chat", undefined, signal);
+	return imageFromBase64(ref.data, ref.mimeType, "chat");
 }
 
 async function generateViaImages(
@@ -105,10 +107,40 @@ async function generateViaImages(
 	const result = asRecord(asArray(asRecord(payload)?.data)[0]);
 	const revisedPrompt = asString(result?.revised_prompt);
 	const image = asString(result?.b64_json);
-	if (image) return inlineImageFromData(model, image, asString(result?.mime_type), revisedPrompt, { route: "images" });
+	if (image) return imageFromBase64(image, asString(result?.mime_type), "images", revisedPrompt);
 	const imageUrl = asString(result?.url);
-	if (imageUrl) return downloadImage(imageUrl, model, revisedPrompt, signal, { route: "images" });
+	if (imageUrl) return downloadImage(imageUrl, "images", revisedPrompt, signal);
 	throw new Error("A6API returned no image data or download URL.");
+}
+
+/** Write the file, then return it both inline and as a saved path. */
+function finishImage(model: string, image: GeneratedImage) {
+	let path: string | undefined;
+	let saveError: string | undefined;
+	try {
+		path = saveImage(model, image.bytes, image.mimeType);
+	} catch (error) {
+		saveError = error instanceof Error ? error.message : String(error);
+		console.warn(`[a6api] could not save the generated image: ${saveError}`);
+	}
+	const described = image.revisedPrompt ? ` Revised prompt: ${image.revisedPrompt}` : "";
+	const saved = path ? ` Saved to ${path}.` : ` Not saved to disk: ${saveError}`;
+	return {
+		content: [
+			{ type: "text" as const, text: `Generated image with ${model}.${saved}${described}` },
+			{ type: "image" as const, data: Buffer.from(image.bytes).toString("base64"), mimeType: image.mimeType },
+		],
+		details: {
+			model,
+			mimeType: image.mimeType,
+			route: image.route,
+			revisedPrompt: image.revisedPrompt,
+			sourceUrl: image.sourceUrl,
+			path,
+			bytes: image.bytes.length,
+			saveError,
+		},
+	};
 }
 
 export async function generateImage(
@@ -129,10 +161,10 @@ export async function generateImage(
 	const baseUrl = (auth.auth.baseUrl ?? resolveBaseUrl(loadConfig())).replace(/\/+$/, "");
 	const headers = buildImageHeaders(auth.auth.headers, apiKey);
 
-	if (usesChatEndpoint(getCatalogModel(model))) {
-		return generateViaChat(model, trimmed, options, baseUrl, headers, signal);
-	}
-	return generateViaImages(model, trimmed, options, baseUrl, headers, signal);
+	const image = usesChatEndpoint(getCatalogModel(model))
+		? await generateViaChat(model, trimmed, options, baseUrl, headers, signal)
+		: await generateViaImages(model, trimmed, options, baseUrl, headers, signal);
+	return finishImage(model, image);
 }
 
 export function registerImageTool(pi: ExtensionAPI): void {

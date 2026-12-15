@@ -159,20 +159,12 @@ export async function requestImagePayload(
 	return responseJson(response);
 }
 
-export function inlineImage(
-	model: string,
-	data: string,
-	mimeType: string,
-	revisedPrompt: string | undefined,
-	extra: Record<string, unknown> = {},
-) {
-	return {
-		content: [
-			{ type: "text" as const, text: `Generated image with ${model}.${revisedPrompt ? ` Revised prompt: ${revisedPrompt}` : ""}` },
-			{ type: "image" as const, data, mimeType },
-		],
-		details: { model, mimeType, revisedPrompt, ...extra },
-	};
+export interface GeneratedImage {
+	bytes: Uint8Array;
+	mimeType: string;
+	route: "images" | "chat";
+	revisedPrompt?: string;
+	sourceUrl?: string;
 }
 
 function decodeImageData(data: string, mimeHint?: string): { bytes: Uint8Array; mimeType: string } {
@@ -189,15 +181,14 @@ function decodeImageData(data: string, mimeHint?: string): { bytes: Uint8Array; 
 	return { bytes, mimeType };
 }
 
-export function inlineImageFromData(
-	model: string,
+export function imageFromBase64(
 	data: string,
 	mimeHint: string | undefined,
-	revisedPrompt: string | undefined,
-	extra: Record<string, unknown> = {},
-) {
-	const { mimeType } = decodeImageData(data, mimeHint);
-	return inlineImage(model, data.replace(/\s+/g, ""), mimeType, revisedPrompt, extra);
+	route: GeneratedImage["route"],
+	revisedPrompt?: string,
+): GeneratedImage {
+	const { bytes, mimeType } = decodeImageData(data, mimeHint);
+	return { bytes, mimeType, route, revisedPrompt };
 }
 
 async function fetchImageRange(url: URL, range: string, signal: AbortSignal | undefined): Promise<{ response: Response; bytes: Uint8Array }> {
@@ -226,11 +217,10 @@ function contentRange(value: string | null): [number, number, number] | undefine
 
 export async function downloadImage(
 	urlText: string,
-	model: string,
+	route: GeneratedImage["route"],
 	revisedPrompt: string | undefined,
 	signal: AbortSignal | undefined,
-	extra: Record<string, unknown> = {},
-) {
+): Promise<GeneratedImage> {
 	let url: URL;
 	try {
 		url = new URL(urlText);
@@ -282,5 +272,5 @@ export async function downloadImage(
 	if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) throw new Error("A6API image download returned an invalid image.");
 	const mimeType = sniffImageMime(bytes) ?? imageMimeType(first.response.headers.get("content-type") ?? undefined);
 	if (!mimeType) throw new Error("A6API image download returned an unsupported image format.");
-	return inlineImage(model, Buffer.from(bytes).toString("base64"), mimeType, revisedPrompt, { sourceUrl: urlText, ...extra });
+	return { bytes, mimeType, route, revisedPrompt, sourceUrl: urlText };
 }
