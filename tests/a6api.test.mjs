@@ -1003,12 +1003,25 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	const originalFetch = globalThis.fetch;
 	const requests = [];
 	const imageBytes = Buffer.from(payloads.image.data[0].b64_json, "base64");
+	const bigBytes = Buffer.concat([imageBytes, Buffer.alloc(40000, 0x5a)]);
 	globalThis.fetch = async (url, options) => {
 		const target = String(url);
 		const prompt = options?.body ? JSON.parse(options.body).prompt : "";
 		requests.push({ url: target, options });
 		if (target === "https://cdn.example/out.png") {
 			return new Response(imageBytes, { status: 200, headers: { "content-type": "image/png" } });
+		}
+		if (target === "https://cdn.example/ranged.png") {
+			const match = /^bytes=(\d+)-(\d+)$/.exec(options?.headers?.Range ?? "");
+			const from = Number(match?.[1] ?? 0);
+			const to = Math.min(Number(match?.[2] ?? bigBytes.length - 1), bigBytes.length - 1);
+			return new Response(bigBytes.subarray(from, to + 1), {
+				status: 206,
+				headers: {
+					"content-type": "image/jpeg",
+					"content-range": `bytes ${from}-${to}/${bigBytes.length}`,
+				},
+			});
 		}
 		if (prompt === "error image") {
 			return new Response(JSON.stringify({ error: { code: "upstream_content_policy_reject", message: "blocked" } }), {
@@ -1018,6 +1031,12 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		}
 		if (prompt === "url image") {
 			return new Response(JSON.stringify({ data: [{ url: "https://cdn.example/out.png", revised_prompt: "Revised" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		if (prompt === "ranged image") {
+			return new Response(JSON.stringify({ data: [{ url: "https://cdn.example/ranged.png" }] }), {
 				status: 200,
 				headers: { "content-type": "application/json" },
 			});
@@ -1054,6 +1073,13 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		check("downloaded image keeps the original bytes", urlResult.content[1].data, imageBytes.toString("base64"));
 		check("downloaded image detects the MIME type", urlResult.content[1].mimeType, "image/png");
 		check("the download URL never receives the API key", download.options.headers.Authorization, undefined);
+
+		const rangedResult = await tool.execute("image-ranged", { prompt: "ranged image" }, undefined, undefined, ctx);
+		const rangeRequests = requests.filter((request) => request.url === "https://cdn.example/ranged.png");
+		ok("chunked download fetches the whole image", rangedResult.content[1]?.data === bigBytes.toString("base64"));
+		check("chunked download sniffs the real PNG over a wrong header", rangedResult.content[1]?.mimeType, "image/png");
+		ok("chunked download uses several range requests", rangeRequests.length > 2);
+		ok("every ranged request sends a Range header", rangeRequests.every((request) => request.options.headers.Range?.startsWith("bytes=")));
 
 		let errorMessage;
 		try {
@@ -1146,6 +1172,109 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		}
 		contains("missing A6API key is explained", missingKeyMessage, "A6API API key is missing");
 		check("missing key makes no API request", unexpectedRequests, 0);
+	} finally {
+		globalThis.fetch = originalFetch;
+		catalog.setCatalog(joined, Date.now() - 5000);
+	}
+}
+
+// Gemini image models are served through chat completions.
+{
+	const { tools } = await buildExt();
+	const tool = tools.get("generate_image");
+	const ctx = makeCtx();
+	const originalFetch = globalThis.fetch;
+	const imageBase = joined.models.find((model) => model.id === "gemini-3.1-flash-image");
+	const chatModel = { ...imageBase, id: "nano-banana-3", name: "Nano Banana 3", endpoints: ["openai"], gatewayAvailable: true };
+	catalog.setCatalog({ models: [...joined.models, chatModel], groupRatio: 1 });
+	const requests = [];
+	const imageBytes = Buffer.from(payloads.image.data[0].b64_json, "base64");
+	const dataUrl = `data:image/png;base64,${payloads.image.data[0].b64_json}`;
+	const chatRequests = () => requests.filter((request) => request.url.endsWith("/chat/completions"));
+	globalThis.fetch = async (url, options) => {
+		const target = String(url);
+		const body = options?.body ? JSON.parse(options.body) : undefined;
+		requests.push({ url: target, options, body });
+		if (target === "https://cdn.example/out.png") {
+			return new Response(imageBytes, { status: 200, headers: { "content-type": "image/png" } });
+		}
+		if (!target.endsWith("/chat/completions")) {
+			return new Response(JSON.stringify(payloads.image), { status: 200, headers: { "content-type": "application/json" } });
+		}
+		const prompt = body?.messages?.[0]?.content;
+		if (prompt === "chat error") {
+			return new Response(JSON.stringify({ error: { code: "upstream_content_policy_reject", message: "blocked" } }), {
+				status: 400,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		const message =
+			prompt === "chat data"
+				? { role: "assistant", content: `Here you go:\n![image](${dataUrl})` }
+				: prompt === "chat array"
+					? { role: "assistant", content: [{ type: "text", text: "done" }, { type: "image_url", image_url: { url: dataUrl } }] }
+					: prompt === "chat images"
+						? { role: "assistant", content: "done", images: [{ type: "image_url", image_url: { url: dataUrl } }] }
+						: prompt === "chat url"
+							? { role: "assistant", content: "![image](https://cdn.example/out.png)" }
+							: { role: "assistant", content: "I cannot draw that." };
+		return new Response(JSON.stringify({ choices: [{ index: 0, message }] }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	};
+	try {
+		const selection = await tool.execute("chat-list", { prompt: "A red apple" }, undefined, undefined, ctx);
+		contains("chat image models are offered by the tool", selection.content[0].text, "nano-banana-3");
+
+		const result = await tool.execute(
+			"chat-data",
+			{ model: "nano-banana-3", prompt: "chat data", aspect_ratio: "16:9", image_size: "2K" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const request = chatRequests()[0];
+		check("Gemini image models target chat completions", request.url, "https://a6api666.top/v1/chat/completions");
+		check("chat image request payload", request.body, {
+			model: "nano-banana-3",
+			messages: [{ role: "user", content: "chat data" }],
+			google: { image_config: { aspect_ratio: "16:9", image_size: "2K" } },
+		});
+		check("chat image request uses bearer authentication", request.options.headers.Authorization, "Bearer test-key");
+		check("chat markdown data URL becomes inline image", result.content[1], {
+			type: "image",
+			data: payloads.image.data[0].b64_json,
+			mimeType: "image/png",
+		});
+		check("chat image details name the route", result.details.route, "chat");
+
+		for (const prompt of ["chat array", "chat images"]) {
+			const parsed = await tool.execute(prompt, { model: "nano-banana-3", prompt }, undefined, undefined, ctx);
+			check(`${prompt} response yields an inline image`, parsed.content[1]?.type, "image");
+			check(`${prompt} response keeps the bytes`, parsed.content[1]?.data, payloads.image.data[0].b64_json);
+		}
+
+		const urlResult = await tool.execute("chat-url", { model: "nano-banana-3", prompt: "chat url" }, undefined, undefined, ctx);
+		check("chat markdown URL downloads the image", urlResult.content[1]?.type, "image");
+		ok("chat URL download stays on the same route", requests.some((item) => item.url === "https://cdn.example/out.png"));
+
+		let noImage;
+		try {
+			await tool.execute("chat-text", { model: "nano-banana-3", prompt: "chat text" }, undefined, undefined, ctx);
+		} catch (error) {
+			noImage = error.message;
+		}
+		contains("chat response without image fails", noImage, "no image in the chat response");
+		contains("chat response failure keeps the model text", noImage, "I cannot draw that");
+
+		let chatError;
+		try {
+			await tool.execute("chat-error", { model: "nano-banana-3", prompt: "chat error" }, undefined, undefined, ctx);
+		} catch (error) {
+			chatError = error.message;
+		}
+		contains("chat image errors expose the gateway code", chatError, "upstream_content_policy_reject");
 	} finally {
 		globalThis.fetch = originalFetch;
 		catalog.setCatalog(joined, Date.now() - 5000);
