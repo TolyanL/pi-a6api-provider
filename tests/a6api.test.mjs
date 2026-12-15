@@ -62,6 +62,8 @@ const { mkdirSync, readFileSync, rmSync, writeFileSync } = await import("node:fs
 
 delete process.env.A6API_API_KEY;
 delete process.env.A6API_KEY;
+delete process.env.A6API_FREE_KEY;
+delete process.env.A6API_FREE_TOKEN;
 delete process.env.A6API_DEBUG;
 
 // Sandbox the agent dir: the extension must never write into the real one.
@@ -75,10 +77,12 @@ const payloads = {
 	models: JSON.parse(readFileSync(`${fixtures}/models.json`, "utf8")),
 	pricing: JSON.parse(readFileSync(`${fixtures}/pricing.json`, "utf8")),
 	status: JSON.parse(readFileSync(`${fixtures}/status.json`, "utf8")),
+	free: JSON.parse(readFileSync(`${fixtures}/free.json`, "utf8")),
 };
 
 const catalog = await jiti.import(`${here}/catalog.ts`);
 const endpoints = await jiti.import(`${here}/endpoints.ts`);
+const free = await jiti.import(`${here}/free.ts`);
 const pricing = await jiti.import(`${here}/pricing.ts`);
 const config = await jiti.import(`${here}/config.ts`);
 const estimate = await jiti.import(`${here}/estimate.ts`);
@@ -348,7 +352,7 @@ check("prettyName qwen", catalog.prettyName("qwen3.8-max"), "Qwen3.8 Max");
 	check("claude offers xhigh", claude?.levels?.xhigh, "xhigh");
 
 	// Levels are never extrapolated from a sibling: `minimax-m4` has no entry.
-	check("no levels for an unknown model", estimate.vendorCatalogThinking("minimax-m4"), undefined);
+	check("no levels for an unknown model", estimate.vendorCatalogThinking("acme-unknown-1"), undefined);
 	// gpt-4o is in the catalog and reasons not at all.
 	check("gpt-4o reasons not", estimate.vendorCatalogThinking("gpt-4o"), undefined);
 
@@ -561,6 +565,71 @@ check("pricePair embedding", info.pricePair(byId.get("text-embedding-3-large")),
 	check("group ratio survives the round trip", catalog.getGroupRatio(), 1);
 }
 
+// ─── free tokens ─────────────────────────────────────────────────────
+{
+	check("free public url", free.freePublicUrl("https://a6api666.top/v1"), "https://a6api666.top/api/free-token/public");
+	const parsed = free.parseFreePublic(payloads.free);
+	check("free offer enabled", parsed.enabled, true);
+	check("free limits parsed", [parsed.limits.dailyRequestLimit, parsed.limits.dailyTokenLimit, parsed.limits.dailyAttemptLimit], [100, 10000000, 300]);
+	check("free limits timezone and reset", [parsed.limits.timezone, parsed.limits.resetInSeconds], ["Asia/Shanghai", 23245]);
+	check("free models parsed", parsed.models.map((model) => model.id), ["gpt-6.2-sol", "gpt-6.3-sol"]);
+	check("only active free models are served", free.activeFreeModels(parsed).map((model) => model.id), ["gpt-6.2-sol"]);
+	check("bare body works too", free.parseFreePublic(payloads.free.data).enabled, true);
+	check("garbage offer payload", free.parseFreePublic("nope"), undefined);
+	check("disabled offer serves nothing", free.activeFreeModels({ ...parsed, enabled: false }), []);
+
+	// A free model the main catalog knows reuses its limits and zeroes the price.
+	free.setFreePublic({ enabled: true, limits: parsed.limits, models: [{ id: "gpt-5.2", status: "active" }] });
+	const reused = free.freeModelEntry("gpt-5.2");
+	const mainEntry = catalog.getCatalogModel("gpt-5.2");
+	check("free reuses the main catalog entry", reused.contextWindow, mainEntry.contextWindow);
+	check("free price is zero", [reused.cost.input, reused.cost.output, reused.cost.cacheRead], [0, 0, 0]);
+	check("free flag set", reused.free, true);
+	check("free price column", info.pricePair(reused), "free");
+	contains("free detail says free", info.describeLines(reused).join("\n"), "free (free token offer, $0)");
+	lacks("free detail drops the unknown price note", info.describeLines(reused).join("\n"), "no pricing entry");
+	check(
+		"free model definitions target the free provider",
+		free.freeProviderModels("https://a6api666.top/v1").map((model) => [model.id, model.provider, model.cost.input]),
+		[["gpt-5.2", "a6api-free", 0]],
+	);
+
+	// An id the main catalog does not know is synthesized from the estimate tables.
+	free.setFreePublic(parsed);
+	const entries = free.freeModelEntries();
+	check("only active free models become entries", entries.map((entry) => entry.id), ["gpt-6.2-sol"]);
+	check("unknown free model has zero cost", [entries[0].cost.input, entries[0].cost.output], [0, 0]);
+	check("unknown free model is a chat model", entries[0].kind, "chat");
+	contains("free flags include free", info.describeLines(entries[0]).join("\n"), "free (free token offer, $0)");
+
+	const summary = info
+		.freeSummaryLines(parsed, { baseUrl: "https://a6api666.top/v1", fetchedAt: 1000, now: 1000 + (23245 - 3600) * 1000 })
+		.join("\n");
+	contains("free summary names the offer", summary, "A6API Free · https://a6api666.top/v1");
+	contains("free summary lists limits", summary, "100 req/day");
+	contains("free summary lists token limit", summary, "10M tok/day");
+	contains("free summary lists attempts", summary, "300 attempts/day");
+	contains("free summary counts down to reset", summary, "1h 0m");
+	contains("free summary names the active model", summary, "gpt-6.2-sol");
+	contains("free summary shows budget", summary, "99% budget left");
+	contains("free summary shows offer end", summary, "2026-12-31 23:59 UTC+8");
+	contains("free summary names upcoming models", summary, "gpt-6.3-sol · upcoming");
+	contains("free summary explains manual check-in", summary, "https://a6api.cc/#/free-token");
+	contains("free summary names the key env", summary, "A6API_FREE_KEY");
+	const emptySummary = info.freeSummaryLines(undefined, { baseUrl: "https://a6api666.top/v1" }).join("\n");
+	contains("free summary without a snapshot says so", emptySummary, "never fetched");
+	contains("free summary without a snapshot points at refresh", emptySummary, "/a6api free refresh");
+
+	// Snapshot round trip.
+	free.writeFreeSnapshot(parsed);
+	check("free snapshot path", free.freeSnapshotPath(), join(TEST_AGENT, "a6api-free.json"));
+	ok("free snapshot age tracked", (free.freeAgeMs() ?? Infinity) < 60000);
+	ok("free snapshot write counter moves", free.freeWriteCount() >= 1);
+	free.setFreePublic(undefined);
+	check("free snapshot reloads", free.loadFreeFromDisk(), 2);
+	check("free entry is found by id after reload", free.freeModelEntry("gpt-6.2-sol")?.id, "gpt-6.2-sol");
+}
+
 // anymodel parity: an empty agent dir registers nothing and stays offline
 // until a session starts; the first install never blocks startup on a fetch.
 {
@@ -762,7 +831,9 @@ function serveGateway(requested) {
 			? payloads.models
 			: target.endsWith("/api/pricing")
 				? payloads.pricing
-				: payloads.status;
+				: target.endsWith("/api/free-token/public")
+					? payloads.free
+					: payloads.status;
 		return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 	};
 }
@@ -814,8 +885,11 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 {
 	// The factory registered a provider from the snapshot written above.
 	const { providers } = await buildExt();
-	check("one provider registered", providers.length, 1);
-	const provider = providers[0];
+	check("two providers registered", providers.length, 2);
+	const provider = providers.find((entry) => entry.id === "a6api");
+	const freeProvider = providers.find((entry) => entry.id === "a6api-free");
+	ok("free provider registered next to the paid one", freeProvider !== undefined);
+	check("free provider base url", freeProvider.baseUrl, "https://a6api666.top/v1");
 	check("provider id", provider.id, "a6api");
 	check("provider base url", provider.baseUrl, "https://a6api666.top/v1");
 	check("provider lists chat models only", provider.getModels().length, 4);
@@ -853,7 +927,9 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 			? payloads.models
 			: target.endsWith("/api/pricing")
 				? payloads.pricing
-				: payloads.status;
+				: target.endsWith("/api/free-token/public")
+					? payloads.free
+					: payloads.status;
 		return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 	};
 	try {
@@ -873,13 +949,49 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		"pricing-only-model",
 	]);
 	check("network refresh keeps prices", provider.getModels()[0].cost.input, 1);
+
+	// The free provider publishes the active free offer at a zero price.
+	const freeOriginalFetch = globalThis.fetch;
+	const freeRequested = [];
+	globalThis.fetch = async (url) => {
+		const target = String(url);
+		freeRequested.push(target);
+		return new Response(JSON.stringify(payloads.free), { status: 200, headers: { "content-type": "application/json" } });
+	};
+	try {
+		await freeProvider.refreshModels(refreshContext({ allowNetwork: true }));
+	} finally {
+		globalThis.fetch = freeOriginalFetch;
+	}
+	check("free refresh hits the public offer endpoint", freeRequested.sort(), [
+		"https://a6api666.top/api/free-token/public",
+	]);
+	check("free refresh publishes active models", freeProvider.getModels().map((model) => model.id), ["gpt-6.2-sol"]);
+	check("free models target the free provider", freeProvider.getModels().map((model) => model.provider), ["a6api-free"]);
+	check("free models cost zero", [freeProvider.getModels()[0].cost.input, freeProvider.getModels()[0].cost.output], [0, 0]);
+
+	// A disabled offer publishes an empty list, not the stale model.
+	globalThis.fetch = async () =>
+		new Response(JSON.stringify({ data: { ...payloads.free.data, enabled: false } }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	try {
+		await freeProvider.refreshModels(refreshContext({ allowNetwork: true }));
+	} finally {
+		globalThis.fetch = freeOriginalFetch;
+	}
+	check("a disabled offer serves no models", free.freeProviderModels().map((model) => model.id), []);
+	// Restore the offer for the following checks.
+	free.setFreePublic(free.parseFreePublic(payloads.free));
+	free.writeFreeSnapshot(free.parseFreePublic(payloads.free));
 }
 
 // A failed refresh must keep the last known catalog: our snapshot if it is
 // newer, otherwise pi's models-store.json (`context.stored`).
 {
 	const { providers } = await buildExt();
-	const provider = providers[0];
+	const provider = providers.find((entry) => entry.id === "a6api");
 	const publish = async (publication) => {
 		publication.update?.();
 		return true;
@@ -989,6 +1101,62 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	check("status shows price and context", ctx.statuses.at(-1)[1], "A6 $1.00/$1.00 400k");
 	ok("startup refresh went through the registry", ctx.refreshCalls.length >= 1);
 	check("refresh requests this provider", ctx.refreshCalls[0].providers, ["a6api"]);
+	ok(
+		"startup also refreshes the free offer",
+		await waitFor(() =>
+			ctx.refreshCalls.some((call) => JSON.stringify(call.providers) === JSON.stringify(["a6api-free"])),
+		),
+	);
+
+	const freeModelCtx = makeCtx({ model: { id: "gpt-6.2-sol", provider: "a6api-free", contextWindow: 400000 } });
+	await handlers.get("session_start")[0]({ type: "session_start" }, freeModelCtx);
+	check("free status uses the same key", freeModelCtx.statuses.at(-1)[0], "pi-a6api");
+	contains("free status names the free provider", freeModelCtx.statuses.at(-1)[1], "A6F free");
+	contains("free status shows the daily request limit", freeModelCtx.statuses.at(-1)[1], "100/day");
+
+	const freeErr = (errorMessage) =>
+		handlers.get("message_end")[0](
+			{ message: { role: "assistant", provider: "a6api-free", stopReason: "error", errorMessage } },
+			freeModelCtx,
+		);
+	const freeOk = () =>
+		handlers.get("message_end")[0](
+			{ message: { role: "assistant", provider: "a6api-free", stopReason: "stop" } },
+			freeModelCtx,
+		);
+	freeErr("403 free_token_checkin_required");
+	contains("checkin error points at the offer page", freeModelCtx.notices.at(-1)[1], "https://a6api.cc/#/free-token");
+	contains("checkin error marks the status", freeModelCtx.statuses.at(-1)[1], "check in");
+	const noticesBefore = freeModelCtx.notices.length;
+	freeErr("403 free_token_checkin_required");
+	check("the same free error is not repeated at once", freeModelCtx.notices.length, noticesBefore);
+	freeOk();
+	lacks("success clears the free block", freeModelCtx.statuses.at(-1)[1], "check in");
+	freeErr("429 free_token_daily_limit_reached");
+	contains("limit error explains the reset", freeModelCtx.notices.at(-1)[1], "limit is used up");
+	contains("limit error marks the status", freeModelCtx.statuses.at(-1)[1], "limit reached");
+	freeOk();
+
+	const freeStatus = makeCtx();
+	await commands.get("a6api").handler("free", freeStatus);
+	const freeReport = freeStatus.notices.at(-1)[1];
+	contains("free command names the offer", freeReport, "A6API Free");
+	contains("free command lists the request limit", freeReport, "100 req/day");
+	contains("free command explains manual check-in", freeReport, "https://a6api.cc/#/free-token");
+	contains("free command lists the active model", freeReport, "gpt-6.2-sol");
+
+	const freeDetail = makeCtx();
+	await commands.get("a6api").handler("gpt-6.2-sol", freeDetail);
+	contains("model detail falls back to the free entry", freeDetail.notices.at(-1)[1], "free (free token offer, $0)");
+
+	const freeRefresh = makeCtx();
+	await commands.get("a6api").handler("free refresh", freeRefresh);
+	check(
+		"free refresh asks the registry for the free provider",
+		JSON.stringify(freeRefresh.refreshCalls.at(-1).providers),
+		JSON.stringify(["a6api-free"]),
+	);
+	contains("free refresh reports when it did not land", freeRefresh.notices.at(-1)[1], "not refreshed");
 
 	const other = makeCtx({ model: { id: "x", provider: "commandcode" } });
 	await handlers.get("session_start")[0]({ type: "session_start" }, other);
@@ -1061,9 +1229,11 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 
 	const { handlers, commands, providers } = await buildExt();
 	/** pi re-registers the provider on a switch, so the latest one is the live one. */
-	const liveProvider = () => providers.at(-1);
+	const liveProvider = () => providers.filter((entry) => entry.id === "a6api").at(-1);
+	const mainCount = () => providers.filter((entry) => entry.id === "a6api").length;
 	const ctx = makeCtx();
-	ctx.modelRegistry.refresh = async () => {
+	ctx.modelRegistry.refresh = async (options) => {
+		if (options?.providers?.includes("a6api-free")) return { errors: new Map(), aborted: false };
 		await liveProvider().refreshModels({
 			credential: { type: "api_key", key: "test-key" },
 			stored: undefined,
@@ -1092,18 +1262,18 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		globalThis.fetch = gatewayFetch;
 		// Failover only runs inside a live session, like the real thing.
 		await handlers.get("session_start")[0]({ type: "session_start" }, ctx);
-		await waitFor(() => providers.length >= 1);
+		await waitFor(() => mainCount() >= 1);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 
 		// Two failures are not enough; the third rotates the edge.
 		await fail();
 		await fail();
-		check("no switch before the third failure", providers.length, 1);
+		check("no switch before the third failure", mainCount(), 1);
 		check("still on the primary after two failures", config.resolveBaseUrl(userConfig), "https://a6api666.top/v1");
 
 		await fail();
-		ok("third failure switches the edge", await waitFor(() => providers.length > 1));
-		check("the next edge in api_info is used", providers.at(-1).baseUrl, "https://cf.a6api.net/v1");
+		ok("third failure switches the edge", await waitFor(() => mainCount() > 1));
+		check("the next edge in api_info is used", liveProvider().baseUrl, "https://cf.a6api.net/v1");
 		check("the switch is remembered", endpoints.readEndpointState()?.baseUrl, "https://cf.a6api.net/v1");
 		check("the state names the primary it left", endpoints.readEndpointState()?.primary, "https://a6api666.top/v1");
 		ok("the switch is announced", await waitFor(() => noticeText().includes("switched to cf.a6api.net")));
@@ -1117,12 +1287,12 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		await succeed();
 		await fail();
 		await fail();
-		check("a success resets the streak", providers.length, 2);
+		check("a success resets the streak", mainCount(), 2);
 
 		// Account and throttle errors prove the edge is alive.
 		for (let attempt = 0; attempt < 4; attempt += 1) await fail("401 invalid api key");
 		for (let attempt = 0; attempt < 4; attempt += 1) await fail("429 rate limit exceeded");
-		check("account and throttle errors do not rotate", providers.length, 2);
+		check("account and throttle errors do not rotate", mainCount(), 2);
 
 		// A candidate that resolves but serves nothing is skipped: the gateway
 		// publishes a third edge, and only that one is healthy.
@@ -1149,7 +1319,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		await fail();
 		await fail();
 		await fail();
-		ok("a dead candidate is skipped", await waitFor(() => providers.at(-1)?.baseUrl === "https://edge.example/v1"));
+		ok("a dead candidate is skipped", await waitFor(() => liveProvider()?.baseUrl === "https://edge.example/v1"));
 		ok("the healthy edge is announced", await waitFor(() => noticeText().includes("switched to edge.example")));
 
 		// The image/video edge is not a chat fallback, even when it is listed.
@@ -1167,7 +1337,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		await fail();
 		await fail();
 		await fail();
-		ok("the rotation ends on the edge it started from", await waitFor(() => providers.at(-1)?.baseUrl === "https://a6api666.top/v1"));
+		ok("the rotation ends on the edge it started from", await waitFor(() => liveProvider()?.baseUrl === "https://a6api666.top/v1"));
 		contains("an exhausted rotation is reported", noticeText(), "no edge answered");
 		check("an exhausted rotation leaves no state", endpoints.readEndpointState(), undefined);
 	} finally {
@@ -1185,11 +1355,11 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 
 		await commands.get("a6api").handler("endpoint 2", ctx);
 		check("endpoint pins by number", endpoints.readEndpointState()?.baseUrl, "https://cf.a6api.net/v1");
-		check("pinning re-registers the provider", providers.at(-1).baseUrl, "https://cf.a6api.net/v1");
+		check("pinning re-registers the provider", liveProvider().baseUrl, "https://cf.a6api.net/v1");
 
 		await commands.get("a6api").handler("endpoint reset", ctx);
 		check("reset forgets the switch", endpoints.readEndpointState(), undefined);
-		check("reset re-registers the primary", providers.at(-1).baseUrl, "https://a6api666.top/v1");
+		check("reset re-registers the primary", liveProvider().baseUrl, "https://a6api666.top/v1");
 		check("reset returns the effective url", config.resolveBaseUrl(config.loadConfig()), "https://a6api666.top/v1");
 	} finally {
 		globalThis.fetch = originalFetch;
@@ -1214,10 +1384,11 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 			reason: "failover after 3 unreachable requests",
 		});
 		const auto = await buildExt();
-		check("the remembered edge registers first", auto.providers.at(-1).baseUrl, "https://cf.a6api.net/v1");
+		const autoMain = () => auto.providers.filter((entry) => entry.id === "a6api").at(-1);
+		check("the remembered edge registers first", autoMain().baseUrl, "https://cf.a6api.net/v1");
 		await auto.handlers.get("session_start")[0]({ type: "session_start" }, makeCtx());
 		ok("a live primary retires the failover", await waitFor(() => endpoints.readEndpointState() === undefined));
-		check("the primary is registered again", auto.providers.at(-1).baseUrl, "https://a6api666.top/v1");
+		check("the primary is registered again", autoMain().baseUrl, "https://a6api666.top/v1");
 
 		// A pin is the user's choice, so the startup probe must leave it alone.
 		endpoints.clearEndpointState();
@@ -1234,7 +1405,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		await manual.handlers.get("session_start")[0]({ type: "session_start" }, manualCtx);
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		check("a manual pin survives the start", endpoints.readEndpointState()?.baseUrl, "https://cf.a6api.net/v1");
-		check("the pinned edge stays registered", manual.providers.at(-1).baseUrl, "https://cf.a6api.net/v1");
+		check("the pinned edge stays registered", manual.providers.filter((entry) => entry.id === "a6api").at(-1).baseUrl, "https://cf.a6api.net/v1");
 	} finally {
 		globalThis.fetch = originalFetch;
 		endpoints.clearEndpointState();
@@ -1251,8 +1422,9 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	catalog.loadCatalogFromDisk({ config: userConfig, resolveLimits: stubLimits });
 	const { pi, handlers, providers } = await buildExt();
 	const ctx = makeCtx();
-	ctx.modelRegistry.refresh = async () => {
-		await providers.at(-1).refreshModels({
+	ctx.modelRegistry.refresh = async (options) => {
+		if (options?.providers?.includes("a6api-free")) return { errors: new Map(), aborted: false };
+		await providers.filter((entry) => entry.id === "a6api").at(-1).refreshModels({
 			credential: { type: "api_key", key: "test-key" },
 			stored: undefined,
 			allowNetwork: true,

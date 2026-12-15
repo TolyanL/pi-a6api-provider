@@ -8,6 +8,7 @@
 import { PROVIDER_NAME, chatModels, type CatalogModel, type ModelKind } from "./catalog.ts";
 import type { ModelThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { PricingCost, PricingEntry } from "./pricing.ts";
+import { activeFreeModels, type FreeLimits, type FreeModel, type FreePublic } from "./free.ts";
 
 // ─── Formatting ──────────────────────────────────────────────────────
 
@@ -44,6 +45,17 @@ export function formatAge(ms: number | undefined): string {
 	return `${Math.round(hours / 24)}d ago`;
 }
 
+/** Countdown as `6h 28m` / `45m` / `<1m`. */
+export function formatDuration(seconds: number): string {
+	if (!Number.isFinite(seconds) || seconds <= 0) return "0m";
+	const total = Math.floor(seconds);
+	const hours = Math.floor(total / 3600);
+	const minutes = Math.floor((total % 3600) / 60);
+	if (hours > 0) return `${hours}h ${minutes}m`;
+	if (minutes > 0) return `${minutes}m`;
+	return "<1m";
+}
+
 const KIND_LABELS: Record<ModelKind, string> = {
 	chat: "chat",
 	image: "image",
@@ -57,6 +69,7 @@ export function kindLabel(kind: ModelKind): string {
 
 /** Price pair shown in the table: in/out per 1M, or per call for generators. */
 export function pricePair(entry: CatalogModel): string {
+	if (entry.free) return "free";
 	// A model the gateway published no price for must not read as free.
 	if (!entry.pricing) return "—";
 	if (entry.pricing.quota === "calls") {
@@ -135,6 +148,7 @@ function flagsLabel(entry: CatalogModel): string {
 		if (entry.vision) flags.push("V");
 	}
 	if (entry.hidden) flags.push("hidden");
+	if (entry.free) flags.push("free");
 	return flags.join(" ");
 }
 
@@ -213,7 +227,9 @@ export function describeLines(model: CatalogModel): string[] {
 	if (model.vendor) lines.push(row("vendor", model.vendor));
 
 	const perCall = model.pricing?.perCallUsd;
-	if (perCall !== undefined) {
+	if (model.free) {
+		lines.push(row("price", "free (free token offer, $0)"));
+	} else if (perCall !== undefined) {
 		lines.push(row("price", `${formatUsd(perCall)} per call`));
 	} else if (model.pricing) {
 		lines.push(row("price", `${formatUsd(model.cost.input)} in / ${formatUsd(model.cost.output)} out per 1M`));
@@ -246,7 +262,7 @@ export function describeLines(model: CatalogModel): string[] {
 	lines.push(row("groups", groupsLabel(model.pricing)));
 	const flags = flagsLabel(model);
 	if (flags) lines.push(row("flags", flags));
-	if (!model.pricing) lines.push(row("note", "no pricing entry: cost accounting stays at zero"));
+	if (!model.pricing && !model.free) lines.push(row("note", "no pricing entry: cost accounting stays at zero"));
 	return lines;
 }
 
@@ -270,4 +286,91 @@ export function summaryLines(catalog: readonly CatalogModel[], meta: SummaryMeta
 		`  pricing     ${meta.version ? `v ${meta.version.slice(0, 12)}` : "unknown"} · default group ×${meta.groupRatio}`,
 		`  snapshot    ${formatAge(age)} (GET /v1/models + GET /api/pricing)`,
 	];
+}
+
+// ─── Free tokens ─────────────────────────────────────────────────────
+
+function pad2(value: number): string {
+	return String(value).padStart(2, "0");
+}
+
+/** Timestamp as Beijing wall time (UTC+8), the offer's reset timezone. */
+function formatBeijing(seconds: number): string {
+	const date = new Date((seconds + 8 * 3600) * 1000);
+	return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
+}
+
+function freeLimitsLabel(limits: FreeLimits | undefined): string | undefined {
+	if (!limits) return undefined;
+	const parts: string[] = [];
+	if (limits.dailyRequestLimit !== undefined) parts.push(`${limits.dailyRequestLimit} req/day`);
+	if (limits.dailyTokenLimit !== undefined) parts.push(`${formatTokens(limits.dailyTokenLimit)} tok/day`);
+	if (limits.dailyAttemptLimit !== undefined) parts.push(`${limits.dailyAttemptLimit} attempts/day`);
+	if (parts.length === 0) return undefined;
+	return `${parts.join(" · ")}${limits.timezone ? ` (${limits.timezone})` : ""}`;
+}
+
+function freeModelLabel(model: FreeModel): string {
+	const details: string[] = [];
+	if (model.dailyRequestLimit !== undefined && model.dailyRequestLimit > 0) {
+		details.push(`${model.dailyRequestLimit} req/day`);
+	}
+	if (model.dailyTokenLimit !== undefined && model.dailyTokenLimit > 0) {
+		details.push(`${formatTokens(model.dailyTokenLimit)} tok/day`);
+	}
+	if (model.budgetRemainingPercent !== undefined && model.hasBudget !== false) {
+		details.push(`${Math.round(model.budgetRemainingPercent)}% budget left`);
+	}
+	if (model.endsAt !== undefined && model.endsAt > 0) {
+		details.push(`ends ${formatBeijing(model.endsAt)} UTC+8`);
+	}
+	return [model.id, ...details].join(" · ");
+}
+
+export interface FreeSummaryMeta {
+	baseUrl: string;
+	fetchedAt?: number;
+	now?: number;
+}
+
+/** Status block for `/a6api free`: offer state, limits, reset, models. */
+export function freeSummaryLines(payload: FreePublic | undefined, meta: FreeSummaryMeta): string[] {
+	const now = meta.now ?? Date.now();
+	const row = (label: string, value: string): string => `  ${padRight(label, 12)}${value}`;
+	const lines = [`A6API Free · ${meta.baseUrl}`];
+	const age = meta.fetchedAt === undefined ? undefined : Math.max(0, now - meta.fetchedAt);
+	if (!payload) {
+		lines.push(row("offer", "never fetched (GET /api/free-token/public)"));
+		lines.push(row("refresh", "/a6api free refresh"));
+	} else {
+		lines.push(
+			row("offer", `${payload.enabled ? "enabled" : "disabled"} · snapshot ${formatAge(age)} (GET /api/free-token/public)`),
+		);
+	}
+	lines.push(
+		row("check-in", "manual: https://a6api.cc/#/free-token (daily check-in unlocks today's free models)"),
+	);
+	if (payload?.limits) {
+		const limits = freeLimitsLabel(payload.limits);
+		if (limits) lines.push(row("limits", limits));
+		if (payload.limits.resetInSeconds !== undefined) {
+			const elapsed = meta.fetchedAt === undefined ? 0 : (now - meta.fetchedAt) / 1000;
+			const remaining = Math.max(0, payload.limits.resetInSeconds - elapsed);
+			lines.push(row("resets", `${formatDuration(remaining)} (00:00 Beijing time)`));
+		}
+	}
+	if (payload) {
+		const active = activeFreeModels(payload);
+		if (active.length === 0) lines.push(row("models", "none active"));
+		for (const [index, model] of active.entries()) {
+			lines.push(row(index === 0 ? "models" : "", freeModelLabel(model)));
+		}
+		const upcoming = payload.models.filter((model) => model.status !== "active");
+		for (const model of upcoming) {
+			lines.push(row("upcoming", `${model.id} · ${model.status}`));
+		}
+	}
+	lines.push(row("key", "A6API_FREE_KEY, or /login → A6API Free API key"));
+	lines.push(row("note", "the free key calls only the active free models; ordinary keys stay billed"));
+	return lines;
 }

@@ -61,7 +61,23 @@ import {
 	withV1,
 	writeEndpointState,
 } from "./endpoints.ts";
-import { describeLines, formatTokens, formatUsd, summaryLines, tableLines } from "./info.ts";
+import {
+	FREE_ENV_VARS,
+	FREE_PROVIDER_ID,
+	FREE_PROVIDER_NAME,
+	fetchFreePublic,
+	freeAgeMs,
+	freeModelEntry,
+	freeProviderModels,
+	freeTtlMs,
+	freeWriteCount,
+	getFreePublic,
+	loadFreeFromDisk,
+	parseFreePublic,
+	setFreePublic,
+	writeFreeSnapshot,
+} from "./free.ts";
+import { describeLines, formatDuration, formatTokens, formatUsd, freeSummaryLines, summaryLines, tableLines } from "./info.ts";
 import { A6ApiPickerComponent } from "./picker.ts";
 import { TextViewComponent } from "./text-view.ts";
 
@@ -89,6 +105,12 @@ let unreachableStreak = 0;
 /** One rotation at a time: a retry storm must not walk the whole edge list. */
 let failoverInFlight = false;
 
+/** Why the free key last refused a request, shown in the status line. */
+let freeBlock: "checkin" | "limit" | undefined;
+let freeNoticeKey: string | undefined;
+let freeNoticeAt = 0;
+const FREE_NOTICE_REPEAT_MS = 30 * 60 * 1000;
+
 export default function a6apiExtension(pi: ExtensionAPI): void {
 	runtimeGeneration += 1;
 	const generation = runtimeGeneration;
@@ -101,7 +123,9 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 	let startupRefreshDone = false;
 
 	const loaded = loadCatalogFromDisk();
+	loadFreeFromDisk();
 	pi.registerProvider(buildProvider());
+	pi.registerProvider(buildFreeProvider());
 	debug(`provider registered with ${loaded} models from ${snapshotPath()}`);
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -110,12 +134,14 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 		// Another process may have switched the edge or refreshed the snapshot.
 		refreshEndpointState();
 		loadCatalogFromDisk();
+		loadFreeFromDisk();
 		renderStatus(ctx);
 		if (!startupRefreshDone) {
 			startupRefreshDone = true;
 			void (async () => {
 				await returnToPrimary(ctx);
 				await refreshCatalog(ctx);
+				await refreshFree(ctx);
 			})();
 		}
 	});
@@ -125,7 +151,12 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", (event, ctx) => {
 		if (generation !== runtimeGeneration) return;
 		const message = event.message;
-		if (message.role !== "assistant" || message.provider !== PROVIDER_ID) return;
+		if (message.role !== "assistant") return;
+		if (message.provider === FREE_PROVIDER_ID) {
+			handleFreeMessage(message, ctx, generation);
+		} else if (message.provider !== PROVIDER_ID) {
+			return;
+		}
 		if (message.stopReason !== "error") {
 			unreachableStreak = 0;
 			return;
@@ -157,6 +188,7 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 				{ value: "list", label: "list [filter]", description: "Print the model table" },
 				{ value: "refresh", label: "refresh", description: "Reload /v1/models and /api/pricing" },
 				{ value: "endpoint", label: "endpoint [n|url|reset]", description: "Show or pin the gateway edge" },
+				{ value: "free", label: "free [refresh]", description: "Free token status and models" },
 			];
 			const ids = getCatalog()
 				.filter((model) => !model.hidden)
@@ -258,6 +290,123 @@ function buildProvider() {
 	});
 }
 
+// ─── Free token provider ─────────────────────────────────────────
+
+/** Chat models pi restored from `models-store.json` for the free provider. */
+function storedFreeModels(context: RefreshModelsContext): Model<"openai-completions">[] {
+	const baseUrl = resolveBaseUrl(loadConfig());
+	const models: Model<"openai-completions">[] = [];
+	for (const model of context.stored?.models ?? []) {
+		if (model.provider !== FREE_PROVIDER_ID) continue;
+		if (model.type !== undefined && model.type !== "chat") continue;
+		models.push({ ...(model as Model<"openai-completions">), baseUrl });
+	}
+	return models;
+}
+
+/** Last known free models when the public offer endpoint cannot be reached. */
+function fallbackFreeModels(context: RefreshModelsContext): Model<"openai-completions">[] {
+	const cached = freeProviderModels();
+	const stored = storedFreeModels(context);
+	const age = freeAgeMs();
+	const cachedAt = age === undefined ? 0 : Date.now() - age;
+	const storedAt = context.stored?.checkedAt ?? 0;
+	if (stored.length > 0 && storedAt > cachedAt) return stored;
+	return cached.length > 0 ? cached : stored;
+}
+
+function buildFreeProvider() {
+	return createProvider({
+		id: FREE_PROVIDER_ID,
+		name: FREE_PROVIDER_NAME,
+		baseUrl: resolveBaseUrl(loadConfig()),
+		auth: { apiKey: envApiKeyAuth(`${FREE_PROVIDER_NAME} API key`, [...FREE_ENV_VARS]) },
+		models: freeProviderModels(),
+		fetchModels: async (context) => {
+			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
+			const age = freeAgeMs();
+			const fresh = age !== undefined && age < freeTtlMs();
+			if (process.env.A6API_DEBUG) {
+				console.error(
+					`[a6api] free fetchModels: allowNetwork=${context.allowNetwork} force=${context.force} cached=${freeProviderModels().length} age=${age === undefined ? "none" : Math.round(age / 1000) + "s"} fresh=${fresh} key=${apiKey ? "yes" : "no"}`,
+				);
+			}
+			if (!context.allowNetwork || !apiKey || (!context.force && fresh)) return fallbackFreeModels(context);
+			try {
+				const raw = await fetchFreePublic(context.signal);
+				const parsed = parseFreePublic(raw);
+				// A malformed answer must not wipe the known models; a valid "disabled"
+				// or "no active models" answer is an offer state and is published as is.
+				if (!parsed) return fallbackFreeModels(context);
+				setFreePublic(parsed);
+				writeFreeSnapshot(parsed);
+				return freeProviderModels();
+			} catch (error) {
+				if (!context.signal.aborted) {
+					console.warn(
+						`[a6api] free token refresh failed, keeping the last known free models: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+				return fallbackFreeModels(context);
+			}
+		},
+		api: openAICompletionsApi(),
+	});
+}
+
+// ─── Free token errors ───────────────────────────────────────────
+
+function freeFailure(text: string): { key: "checkin" | "limit" | "not-free" | "disabled"; block?: "checkin" | "limit" } | undefined {
+	if (/free_token_checkin_required|\b1433\b/.test(text)) return { key: "checkin", block: "checkin" };
+	if (/free_token_daily_limit_reached|\b1426\b/.test(text)) return { key: "limit", block: "limit" };
+	if (/free_token_model_not_free|\b1430\b/.test(text)) return { key: "not-free" };
+	if (/free_token_disabled|\b1427\b/.test(text)) return { key: "disabled" };
+	return undefined;
+}
+
+/**
+ * React to a failed free-key request. The offer's own errors prove the edge is
+ * alive, so this never rotates the endpoint; it only explains what to do.
+ */
+function handleFreeMessage(message: { stopReason?: string; errorMessage?: string }, ctx: ExtensionContext, generation: number): void {
+	if (message.stopReason !== "error" || !message.errorMessage) {
+		freeBlock = undefined;
+		freeNoticeKey = undefined;
+		renderStatus(ctx);
+		return;
+	}
+	const failure = freeFailure(message.errorMessage);
+	if (!failure) return;
+	freeBlock = failure.block;
+	renderStatus(ctx);
+	const now = Date.now();
+	if (freeNoticeKey === failure.key && now - freeNoticeAt < FREE_NOTICE_REPEAT_MS) return;
+	freeNoticeKey = failure.key;
+	freeNoticeAt = now;
+	switch (failure.key) {
+		case "checkin":
+			notify(
+				ctx,
+				"A6API Free: daily check-in required — open https://a6api.cc/#/free-token and check in to unlock today's free model.",
+				"warning",
+			);
+			break;
+		case "limit": {
+			const reset = getFreePublic()?.limits?.resetInSeconds;
+			const when = reset !== undefined ? ` resets in ${formatDuration(reset)} (00:00 Beijing time).` : " resets at 00:00 Beijing time.";
+			notify(ctx, `A6API Free: today's free limit is used up.${when}`, "warning");
+			break;
+		}
+		case "not-free":
+			notify(ctx, "A6API Free: this model is no longer in the free offer, refreshing the free model list.", "warning");
+			if (sessionActive && generation === runtimeGeneration) void refreshFree(ctx, { attempts: 1 });
+			break;
+		case "disabled":
+			notify(ctx, "A6API Free: the free token offer is not available for this account right now.", "warning");
+			break;
+	}
+}
+
 // ─── Endpoint failover ───────────────────────────────────────────────
 
 /** Stale ctx after a session switch or shutdown must not take pi down. */
@@ -294,6 +443,7 @@ function activateEndpoint(
 	if (!pi) return false;
 	try {
 		pi.registerProvider(buildProvider());
+		pi.registerProvider(buildFreeProvider());
 	} catch (error) {
 		console.warn(
 			`[a6api] endpoint switch recorded, it will be applied on the next start: ${error instanceof Error ? error.message : String(error)}`,
@@ -373,10 +523,17 @@ async function returnToPrimary(ctx: ExtensionContext): Promise<void> {
 
 // ─── Catalog refresh ─────────────────────────────────────────────────
 
-/** Refresh through pi's registry so the provider list and the snapshot agree. */
-async function refreshCatalog(
+interface RefreshOptions {
+	attempts?: number;
+	timeoutMs?: number;
+}
+
+/** Refresh one provider through pi's registry so the provider list and snapshot agree. */
+async function refreshProvider(
 	ctx: ExtensionContext,
-	options: { attempts?: number; timeoutMs?: number } = {},
+	providerId: string,
+	writes: () => number,
+	options: RefreshOptions = {},
 ): Promise<boolean> {
 	const attempts = options.attempts ?? CATALOG_REFRESH_ATTEMPTS;
 	const timeoutMs = options.timeoutMs ?? CATALOG_REFRESH_TIMEOUT_MS;
@@ -387,48 +544,72 @@ async function refreshCatalog(
 	try {
 		for (let attempt = 0; attempt < attempts; attempt += 1) {
 			if (!sessionActive) {
-				debugLog("refreshCatalog: session ended, stopping");
+				debugLog(`refresh ${providerId}: session ended, stopping`);
 				break;
 			}
 			if (attempt > 0) await delay(CATALOG_REFRESH_RETRY_MS * attempt);
-			const before = snapshotWriteCount();
+			const before = writes();
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), timeoutMs);
 			try {
 				const result = await ctx.modelRegistry.refresh({
-					providers: [PROVIDER_ID],
+					providers: [providerId],
 					force: true,
 					signal: controller.signal,
 				});
-				const error = result.errors.get(PROVIDER_ID);
+				const error = result.errors.get(providerId);
 				if (error) {
-					console.warn(`[a6api] catalog refresh failed: ${error.message}`);
+					console.warn(`[a6api] ${providerId} refresh failed: ${error.message}`);
 					break;
 				}
 			} catch (error) {
-				console.warn(`[a6api] catalog refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+				console.warn(
+					`[a6api] ${providerId} refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
 				break;
 			} finally {
 				clearTimeout(timeout);
 			}
 
 			// Success means the refresh actually wrote a snapshot.
-			const after = snapshotWriteCount();
+			const after = writes();
 			fetched = after !== before;
 			if (fetched) {
-				debugLog(`refreshCatalog: fetched catalog (attempt ${attempt + 1})`);
+				debugLog(`refresh ${providerId}: fetched (attempt ${attempt + 1})`);
 				break;
 			}
-			debugLog(`refreshCatalog: attempt ${attempt + 1} was superseded`);
+			debugLog(`refresh ${providerId}: attempt ${attempt + 1} was superseded`);
 		}
 	} catch (error) {
-		debugLog(`refreshCatalog: aborted (${error instanceof Error ? error.message : String(error)})`);
+		debugLog(`refresh ${providerId}: aborted (${error instanceof Error ? error.message : String(error)})`);
 		return false;
 	} finally {
 		// The session may have shut down while the request was in flight.
 		if (sessionActive) renderStatus(ctx);
 	}
 	return fetched;
+}
+
+function refreshCatalog(ctx: ExtensionContext, options: RefreshOptions = {}): Promise<boolean> {
+	return refreshProvider(ctx, PROVIDER_ID, snapshotWriteCount, options);
+}
+
+function refreshFree(ctx: ExtensionContext, options: RefreshOptions = {}): Promise<boolean> {
+	return (async () => {
+		const fetched = await refreshProvider(ctx, FREE_PROVIDER_ID, freeWriteCount, options);
+		// The baseline models of a registered provider are fixed at registration, so a
+		// changed offer (a new free model, or none left) needs a fresh registration.
+		if (fetched && registeredPi) {
+			try {
+				registeredPi.registerProvider(buildFreeProvider());
+			} catch (error) {
+				console.warn(
+					`[a6api] free provider re-registration failed, restart pi to see the new free models: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+		return fetched;
+	})();
 }
 
 function delay(ms: number): Promise<void> {
@@ -445,18 +626,27 @@ function delay(ms: number): Promise<void> {
 function renderStatus(ctx: ExtensionContext, options: { clear?: boolean } = {}): void {
 	try {
 		if (!ctx.hasUI) return;
-		if (options.clear || ctx.model?.provider !== PROVIDER_ID) {
+		const provider = ctx.model?.provider;
+		const isA6 = provider === PROVIDER_ID || provider === FREE_PROVIDER_ID;
+		if (options.clear || !isA6 || !ctx.model) {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 			return;
 		}
 		const model = ctx.model;
 		if (!model) return;
-		const entry = getCatalogModel(model.id);
 		const context = formatTokens(model.contextWindow);
 		// A failover is invisible otherwise, and it changes where requests go.
 		const config = loadConfig();
 		const active = resolveBaseUrl(config);
 		const edge = active === primaryBaseUrl(config) ? "" : ` · ${endpointHost(active)}`;
+		if (provider === FREE_PROVIDER_ID) {
+			const limit = getFreePublic()?.limits?.dailyRequestLimit;
+			const quota = limit !== undefined ? ` · ${limit}/day` : "";
+			const block = freeBlock === "checkin" ? " · check in" : freeBlock === "limit" ? " · limit reached" : "";
+			ctx.ui.setStatus(STATUS_KEY, `A6F free${quota} ${context}${edge}${block}`);
+			return;
+		}
+		const entry = getCatalogModel(model.id);
 		if (!entry || entry.kind !== "chat") {
 			ctx.ui.setStatus(STATUS_KEY, `A6 ${context}${edge}`);
 			return;
@@ -576,16 +766,49 @@ async function handleCommand(args: string, ctx: ExtensionCommandContext, pi: Ext
 
 		case "refresh": {
 			const fetched = await refreshCatalog(ctx);
+			await refreshFree(ctx);
 			const chat = chatModels(getCatalog()).length;
+			const free = freeProviderModels().map((model) => model.id);
 			const edge = endpointHost(resolveBaseUrl(loadConfig()));
 			if (fetched) {
-				ctx.ui.notify(`A6API catalog refreshed via ${edge}: ${chat} chat models of ${getCatalog().length}.`, "info");
+				ctx.ui.notify(
+					`A6API catalog refreshed via ${edge}: ${chat} chat models of ${getCatalog().length}; free: ${free.length > 0 ? free.join(", ") : "none active"}.`,
+					"info",
+				);
 			} else {
 				ctx.ui.notify(
 					`Catalog not refreshed via ${edge} (no A6API key, offline, or superseded). Cached: ${chat} chat models.`,
 					"warning",
 				);
 			}
+			return;
+		}
+
+		case "free": {
+			const target = rest.join(" ").trim().toLowerCase();
+			if (target === "refresh") {
+				const fetched = await refreshFree(ctx, { attempts: 2 });
+				const free = freeProviderModels().map((model) => model.id);
+				ctx.ui.notify(
+					fetched
+						? `A6API Free list refreshed: ${free.length > 0 ? free.join(", ") : "no active free models"}.`
+						: "A6API Free list not refreshed (no free key, offline, or superseded); showing the cached offer.",
+					fetched ? "info" : "warning",
+				);
+				return;
+			}
+			if (target.length > 0) {
+				report(`A6API Free · unknown "${target}"`, ["Usage: /a6api free | /a6api free refresh"]);
+				return;
+			}
+			const age = freeAgeMs();
+			report(
+				"A6API Free",
+				freeSummaryLines(getFreePublic(), {
+					baseUrl: resolveBaseUrl(loadConfig()),
+					fetchedAt: age === undefined ? undefined : Date.now() - age,
+				}),
+			);
 			return;
 		}
 
@@ -638,7 +861,7 @@ async function handleCommand(args: string, ctx: ExtensionCommandContext, pi: Ext
 		}
 
 		default: {
-			const entry = getCatalogModel(trimmed);
+			const entry = getCatalogModel(trimmed) ?? freeModelEntry(trimmed);
 			if (!entry) {
 				const closest = tableLines(getCatalog(), trimmed).slice(1, 11);
 				report(`A6API · no model "${trimmed}"`, ["Closest entries:", ...closest.map((line) => `  ${line}`)]);

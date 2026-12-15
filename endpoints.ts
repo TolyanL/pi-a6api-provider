@@ -210,7 +210,7 @@ export function clearEndpointState(): void {
  * belong to the account, so rotating the endpoint would not help.
  */
 const REACHABLE_FAILURE =
-	/(?<![a-z0-9])(?:429)(?![a-z0-9])|rate.?limit|too many requests|overloaded|capacity|servers? (?:are )?(?:currently )?busy|insufficient_quota|quota exceeded|out of budget|billing|invalid.?api.?key|unauthori[sz]ed|forbidden/i;
+	/(?<![a-z0-9])(?:429)(?![a-z0-9])|rate.?limit|too many requests|overloaded|capacity|servers? (?:are )?(?:currently )?busy|insufficient_quota|quota exceeded|out of budget|billing|invalid.?api.?key|unauthori[sz]ed|forbidden|free_token_/i;
 
 /**
  * Did this failure mean "the gateway could not be reached"? Uses pi's own

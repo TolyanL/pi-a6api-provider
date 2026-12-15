@@ -5,14 +5,17 @@
 
 An [A6API](https://a6api.vip) provider and model browser for [Pi](https://pi.dev). A6API is an OpenAI-compatible model gateway — a new-api fork that fans out to OpenAI, Anthropic, Google, DeepSeek, Moonshot, Zhipu, Qwen, xAI, and others.
 
-The extension does two things:
+The extension does three things:
 
 1. **Provider `a6api`** with a catalog discovered from the gateway, so its models appear in `/model`, `Ctrl+P` and `/models` like a built-in provider, with real prices in the footer and in `/session`.
-2. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, thinking levels, vendor, gateway groups, and per-call prices for image/video models.
+2. **Provider `a6api-free`** for the free-token offer: active free models (currently `gpt-6.2-sol`) with a zero price, discovered from the public offer endpoint and served with your free key.
+3. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, thinking levels, vendor, gateway groups, and per-call prices for image/video models.
 
 ## Features
 
 - **Provider `a6api`** — models come from `GET /v1/models` and are registered like built-ins, so every model picker in Pi works unchanged.
+- **Provider `a6api-free`** — free-token models come from the public `GET /api/free-token/public` (active offers, daily limits, reset countdown) and are registered with `$0` cost, so the footer and cost accounting never bill you for them. The daily check-in stays manual: run `/a6api free` for the status and the offer page link.
+- **Free-key diagnostics** — the gateway's free-token errors are recognized and explained (check-in required, daily limit used up, model no longer free, offer disabled); they never trigger an edge failover, and the footer marks the state (`A6F free · 100/day 400k · check in`).
 - **Real prices** — the gateway's ratios are converted to USD per million tokens (input, output, cache read/write, long-context tiers), and Pi's own cost accounting uses those numbers.
 - **Model browser** — `/a6api` with fuzzy filtering, sort order by name / cheapest / largest context, and a detail pane that names the source of every limit.
 - **Context estimates** — windows and output limits come from Pi's own vendor catalogs (or a sibling model), then the gateway's long-context floor, then a small family table.
@@ -83,7 +86,9 @@ The catalog snapshot is built by the first session (a background refresh at sess
 | `/a6api` | Model browser: filter, sort, details; enter switches the session model |
 | `/a6api list [filter]` | Plain table (id, in/out price, context, flags), scrollable overlay |
 | `/a6api <model>` | Details for one model, e.g. `/a6api claude-sonnet-5` |
-| `/a6api refresh` | Reload `GET /v1/models` and `GET /api/pricing` |
+| `/a6api refresh` | Reload `GET /v1/models` and `GET /api/pricing`, plus the free offer |
+| `/a6api free` | Free-token status: offer state, limits, reset countdown, active models, check-in link |
+| `/a6api free refresh` | Reload `GET /api/free-token/public` and re-register the `a6api-free` provider |
 | `/a6api endpoint` | List the gateway edges, the active one, and the primary |
 | `/a6api endpoint <n\|url>` | Pin an edge by number or URL and refresh the catalog |
 | `/a6api endpoint reset` | Drop a remembered failover and go back to the primary |
@@ -92,7 +97,7 @@ Picker keys: `↑↓` move, `⏎` use model, `esc` close, typing filters, `tab` 
 
 Image, video, and embedding models are listed with their price but cannot be selected as the session model — the gateway bills them per call and serves them from `/v1/images/generations` or `/v1/videos`, which Pi does not drive.
 
-The footer status shows the live price of the current model (`A6 $1.00/$5.00 200k`). Pi's own cost accounting uses the same numbers, so the session cost is A6API's price, not the upstream vendor's list price.
+The footer status shows the live price of the current model (`A6 $1.00/$5.00 200k`), or `A6F free · 100/day 400k` for the free provider, with `· check in` or `· limit reached` after the matching free-key error. Pi's own cost accounting uses the same numbers, so the session cost is A6API's price, not the upstream vendor's list price.
 
 ## Configuration
 
@@ -129,7 +134,36 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 | `models.<id>.compat` | Extra `openai-completions` compatibility flags |
 | `models.<id>.hidden` | Hide just this model |
 
-`A6API_CATALOG_TTL_MS` controls snapshot freshness (default one hour), `A6API_PRICING_URL` points at a different pricing endpoint, `A6API_DEBUG=1` logs refresh and failover decisions to stderr, and `PI_A6API_CONFIG` relocates the config file (used by the tests).
+`A6API_CATALOG_TTL_MS` controls snapshot freshness (default one hour), `A6API_FREE_TTL_MS` the free offer snapshot (default 30 minutes), `A6API_PRICING_URL` points at a different pricing endpoint, `A6API_DEBUG=1` logs refresh and failover decisions to stderr, and `PI_A6API_CONFIG` relocates the config file (used by the tests).
+
+## Free tokens
+
+A6API gives every account a system-generated free key that can call the current free models — today `gpt-6.2-sol`, 100 requests, 10M tokens and 300 attempts per day, resetting at 00:00 Beijing time (UTC+8). The free model unlocks after a daily check-in on [a6api.cc/#/free-token](https://a6api.cc/#/free-token).
+
+The extension splits this into two parts:
+
+- **Public offer data** (`GET /api/free-token/public`) needs no login. The free provider refreshes it (TTL 30 minutes, `A6API_FREE_TTL_MS` overrides), keeps the snapshot in `~/.pi/agent/a6api-free.json` for offline starts, and publishes the active free models as `a6api-free/<id>` at `$0`. When the offer changes, the next refresh re-registers the provider with the new model list; a disabled or empty offer publishes no free models.
+- **Check-in and the account counters** need the website session, so they stay **manual**: open the offer page once a day and press "check in". `/a6api free` prints the limits, the reset countdown, the active models and the check-in link. There is no cookie storage and no automated check-in.
+
+Use the free key with the free provider:
+
+```text
+/login
+# → A6API Free API key
+```
+
+or set `A6API_FREE_KEY` (or `A6API_FREE_TOKEN`). An ordinary A6API key still bills these models normally — the free key is a separate key and cannot be used for anything else.
+
+When a free-key request is rejected, the error code is recognized and explained instead of looking like a network failure:
+
+| Code | Meaning | What the extension does |
+| --- | --- | --- |
+| `1433 free_token_checkin_required` | Today's check-in is missing | Reminds you with the offer page link; the footer says `check in` |
+| `1426 free_token_daily_limit_reached` | Daily request/token limit used up | Reports the reset countdown; the footer says `limit reached` |
+| `1430 free_token_model_not_free` | Model left the free offer | Refreshes the free model list |
+| `1427 free_token_disabled` | Offer is not available for this account | Explains the state |
+
+None of these rotate the gateway edge, and a successful free request clears the footer mark. Free keys only support text chat endpoints (`/v1/chat/completions`, `/v1/responses`, …), not image/video or account endpoints.
 
 ## Gateway edges and failover
 
@@ -217,6 +251,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 - Thinking levels are inherited from pi's catalog, so they describe the upstream model, not the route: the gateway may serve a request from a provider that clamps or ignores `reasoning_effort`, and the extension cannot see which one answered.
 - Prices are `default`-group prices; a special-group token pays less, and the extension cannot see the group.
 - Image, video, and embedding models are browsable but not callable as the session model.
+- The daily free-token check-in is manual: without a website session the extension cannot check in for you, and it cannot read your own per-account usage counters — it shows the public offer limits and reacts to the gateway's free-key errors.
 - The browser is TUI-only; `/a6api list` and `/a6api <model>` still work as plain text elsewhere.
 
 ## Layout
@@ -229,6 +264,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 | `estimate.ts` | Family table for context/output limits, and the pi-catalog lookup for limits and thinking levels |
 | `config.ts` | `~/.pi/agent/a6api.json` and the effective endpoint |
 | `endpoints.ts` | `api_info` edges, failover state, unreachable classification |
+| `free.ts` | `GET /api/free-token/public` parsing, free offer snapshot, `a6api-free` model definitions |
 | `info.ts` | Summary, table, and detail text |
 | `picker.ts` | TUI model browser |
 | `text-view.ts` | Scrollable overlay for long command output |
@@ -239,7 +275,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 npm test    # node tests/a6api.test.mjs
 ```
 
-The harness loads the extension through Pi's own `jiti`, uses the fixture payloads in `tests/fixtures` instead of the network, and sandboxes the agent dir in `/tmp`. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
+The harness loads the extension through Pi's own `jiti`, uses the fixture payloads in `tests/fixtures` instead of the network, and sandboxes the agent dir in `/tmp`. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the free offer payload and snapshot, the zero-priced `a6api-free` provider and its refresh, free-key error diagnostics, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
 
 ## License
 

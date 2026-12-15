@@ -100,6 +100,8 @@ export interface CatalogModel {
 	cost: PricingCost;
 	compat?: OpenAICompletionsCompat;
 	hidden: boolean;
+	/** Served by the free-token offer with a zeroed price. */
+	free?: boolean;
 }
 
 /** The joined catalog plus the gateway metadata the info command reports. */
@@ -311,7 +313,11 @@ export function chatModels(catalog: readonly CatalogModel[]): CatalogModel[] {
  * to the picker: levels pi can offer (`thinkingLevels`), a wire format
  * (`thinkingFormat`), and the effort field enabled on top of it.
  */
-export function toModel(entry: CatalogModel, baseUrl = resolveBaseUrl(loadConfig())): Model<"openai-completions"> {
+export function toModel(
+	entry: CatalogModel,
+	baseUrl = resolveBaseUrl(loadConfig()),
+	provider = PROVIDER_ID,
+): Model<"openai-completions"> {
 	const compat: OpenAICompletionsCompat = {
 		// The gateway fans out to non-OpenAI upstreams, which reject
 		// `max_completion_tokens`; `max_tokens` is the common denominator.
@@ -333,7 +339,7 @@ export function toModel(entry: CatalogModel, baseUrl = resolveBaseUrl(loadConfig
 		id: entry.id,
 		name: entry.name,
 		api: API,
-		provider: PROVIDER_ID,
+		provider,
 		baseUrl,
 		reasoning: entry.reasoning,
 		input: entry.vision ? ["text", "image"] : ["text"],
