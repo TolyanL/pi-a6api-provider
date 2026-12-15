@@ -4,7 +4,7 @@
  * Provider: registers `a6api` (OpenAI-compatible gateway at
  * https://a6api666.top/v1) with a catalog discovered from the gateway, so the
  * models appear in `/model`, `Ctrl+P` and `/models` like a built-in provider,
- * priced in the footer and in `/session`.
+ * priced in `/session`, with the account balance in the footer.
  *
  * Failover: the gateway publishes its edges in `GET /api/status` (`api_info`).
  * When three requests in a row cannot reach the model, the provider re-registers
@@ -47,6 +47,7 @@ import {
 	writeSnapshotPayload,
 	type CatalogModel,
 } from "./catalog.ts";
+import { balanceAgeMs, fetchBalance, getBalance, setBalance } from "./balance.ts";
 import { loadConfig, primaryBaseUrl, resolveBaseUrl } from "./config.ts";
 import {
 	FAILOVER_AFTER,
@@ -83,6 +84,7 @@ import { TextViewComponent } from "./text-view.ts";
 import { registerImageTool } from "./image.ts";
 
 const STATUS_KEY = "pi-a6api";
+const BALANCE_TTL_MS = 15_000;
 const CATALOG_REFRESH_TIMEOUT_MS = 8_000;
 const CATALOG_REFRESH_ATTEMPTS = 3;
 const CATALOG_REFRESH_RETRY_MS = 600;
@@ -105,6 +107,9 @@ let unreachableStreak = 0;
 
 /** One rotation at a time: a retry storm must not walk the whole edge list. */
 let failoverInFlight = false;
+
+/** One balance request at a time; the next message can ask again after it settles. */
+let balanceInFlight: Promise<void> | undefined;
 
 /** Why the free key last refused a request, shown in the status line. */
 let freeBlock: "checkin" | "limit" | undefined;
@@ -138,6 +143,7 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 		loadCatalogFromDisk();
 		loadFreeFromDisk();
 		renderStatus(ctx);
+		void refreshBalance(ctx, generation);
 		if (!startupRefreshDone) {
 			startupRefreshDone = true;
 			void (async () => {
@@ -158,6 +164,9 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 			handleFreeMessage(message, ctx, generation);
 		} else if (message.provider !== PROVIDER_ID) {
 			return;
+		} else {
+			// A completed request changes the account balance shown in the footer.
+			void refreshBalance(ctx, generation, { force: true });
 		}
 		if (message.stopReason !== "error") {
 			unreachableStreak = 0;
@@ -175,6 +184,7 @@ export default function a6apiExtension(pi: ExtensionAPI): void {
 
 	pi.on("model_select", async (_event, ctx) => {
 		renderStatus(ctx);
+		void refreshBalance(ctx, generation);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
@@ -636,31 +646,59 @@ function renderStatus(ctx: ExtensionContext, options: { clear?: boolean } = {}):
 		}
 		const model = ctx.model;
 		if (!model) return;
-		const context = formatTokens(model.contextWindow);
 		// A failover is invisible otherwise, and it changes where requests go.
 		const config = loadConfig();
 		const active = resolveBaseUrl(config);
 		const edge = active === primaryBaseUrl(config) ? "" : ` · ${endpointHost(active)}`;
 		if (provider === FREE_PROVIDER_ID) {
+			const context = formatTokens(model.contextWindow);
 			const limit = getFreePublic()?.limits?.dailyRequestLimit;
 			const quota = limit !== undefined ? ` · ${limit}/day` : "";
 			const block = freeBlock === "checkin" ? " · check in" : freeBlock === "limit" ? " · limit reached" : "";
 			ctx.ui.setStatus(STATUS_KEY, `A6F free${quota} ${context}${edge}${block}`);
 			return;
 		}
-		const entry = getCatalogModel(model.id);
-		if (!entry || entry.kind !== "chat") {
-			ctx.ui.setStatus(STATUS_KEY, `A6 ${context}${edge}`);
-			return;
-		}
-		const price =
-			entry.cost.input === 0 && entry.cost.output === 0
-				? "price unknown"
-				: `${formatUsd(entry.cost.input)}/${formatUsd(entry.cost.output)}`;
-		ctx.ui.setStatus(STATUS_KEY, `A6 ${price} ${context}${edge}`);
+		const account = getBalance();
+		const balance = account ? formatUsd(account.amount) : "$…";
+		ctx.ui.setStatus(STATUS_KEY, `A6 ${balance}${edge}`);
 	} catch {
 		// Stale ctx: the session is gone, so there is nothing left to paint.
 	}
+}
+
+/**
+ * Read the account balance and repaint the footer. Detached on purpose: the
+ * request must never delay session start or a completed model turn, and a
+ * failure keeps the last known balance (or the placeholder) on screen.
+ */
+function refreshBalance(ctx: ExtensionContext, generation: number, options: { force?: boolean } = {}): Promise<void> {
+	if (!sessionActive || generation !== runtimeGeneration) return Promise.resolve();
+	if (ctx.model?.provider !== PROVIDER_ID) return Promise.resolve();
+	if (!options.force) {
+		const age = balanceAgeMs();
+		if (age !== undefined && age < BALANCE_TTL_MS) return Promise.resolve();
+	}
+	if (balanceInFlight) return balanceInFlight;
+	const run = (async () => {
+		try {
+			const auth = await ctx.modelRegistry.getProviderAuth(PROVIDER_ID);
+			const apiKey = auth?.auth.apiKey;
+			if (!apiKey) return;
+			const baseUrl = (auth.auth.baseUrl ?? resolveBaseUrl(loadConfig())).replace(/\/+$/, "");
+			const next = await fetchBalance(apiKey, baseUrl);
+			setBalance(next, Date.now());
+			if (generation === runtimeGeneration && sessionActive) renderStatus(ctx);
+		} catch (error) {
+			if (process.env.A6API_DEBUG) {
+				console.error(`[a6api] balance refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+	})();
+	balanceInFlight = run;
+	void run.finally(() => {
+		if (balanceInFlight === run) balanceInFlight = undefined;
+	});
+	return run;
 }
 
 // ─── Command ─────────────────────────────────────────────────────────

@@ -7,7 +7,7 @@ An [A6API](https://a6api.vip) provider and model browser for [Pi](https://pi.dev
 
 The extension adds provider support, image generation, and model browsing:
 
-1. **Provider `a6api`** with a catalog discovered from the gateway, so its models appear in `/model`, `Ctrl+P` and `/models` like a built-in provider, with real prices in the footer and in `/session`.
+1. **Provider `a6api`** with a catalog discovered from the gateway, so its models appear in `/model`, `Ctrl+P` and `/models` like a built-in provider, with real prices in `/session` and the account balance in the footer.
 2. **Provider `a6api-free`** for the free-token offer: active free models (currently `gpt-6.2-sol`) with a zero price, discovered from the public offer endpoint and served with your free key.
 3. **Image generation**: `generate_image` calls A6API's OpenAI Images endpoint or chat completions for Gemini image models (such as `nano-banana-3`) and returns generated images directly to Pi.
 4. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, thinking levels, vendor, gateway groups, and per-call prices for image/video models.
@@ -18,6 +18,7 @@ The extension adds provider support, image generation, and model browsing:
 - **Provider `a6api-free`** — free-token models come from the public `GET /api/free-token/public` (active offers, daily limits, reset countdown) and are registered with `$0` cost, so the footer and cost accounting never bill you for them. The daily check-in stays manual: run `/a6api free` for the status and the offer page link.
 - **Free-key diagnostics** — the gateway's free-token errors are recognized and explained (check-in required, daily limit used up, model no longer free, offer disabled); they never trigger an edge failover, and the footer marks the state (`A6F free · 100/day 400k · check in`).
 - **Real prices** — the gateway's ratios are converted to USD per million tokens (input, output, cache read/write, long-context tiers), and Pi's own cost accounting uses those numbers.
+- **Balance in the footer** — the footer shows `A6 $<balance>`, read from `GET /v1/user/balance` with the relay key and refreshed at session start, on model switch, and after each `a6api` turn.
 - **Model browser** — `/a6api` with fuzzy filtering, sort order by name / cheapest / largest context, and a detail pane that names the source of every limit.
 - **Context estimates** — windows and output limits come from Pi's own vendor catalogs (or a sibling model), then the gateway's long-context floor, then a small family table.
 - **Thinking levels** — `reasoning_effort` per model, with the level map taken from Pi's catalog: `xhigh`/`max` where the upstream has them, the right wire format per family (OpenAI, zai, deepseek, …), and none at all for models the catalog cannot describe.
@@ -102,7 +103,7 @@ Every generated image is also written to disk, `~/Pictures` by default, as `<YYY
 
 For example, ask Pi to create a cinematic image of a red fox in a snowy pine forest. With more than one image model, run `generate_image` with your chosen model ID from the available-model list. For Gemini image models, `nano-banana-3` accepts `aspect_ratio: "16:9"` and `image_size: "2K"`. Image generation makes a paid API request; the tool submits it once and never retries it automatically.
 
-The footer status shows the live price of the current model (`A6 $1.00/$5.00 200k`), or `A6F free · 100/day 400k` for the free provider, with `· check in` or `· limit reached` after the matching free-key error. Pi's own cost accounting uses the same numbers, so the session cost is A6API's price, not the upstream vendor's list price.
+For the paid provider the footer status shows the account balance (`A6 $2.56`), read from `GET /v1/user/balance` with the relay key; it starts as `A6 $…` until the first answer arrives. The free provider keeps `A6F free · 100/day 400k`, with `· check in` or `· limit reached` after the matching free-key error. Pi's own cost accounting still uses the catalog prices, so the session cost is A6API's price, not the upstream vendor's list price.
 
 ## Configuration
 
@@ -192,7 +193,7 @@ Failover keeps a counter of **unreachable** answers — transport failures, drop
 2. A real catalog refresh from that host decides whether the switch worked. A host that resolves but serves nothing is skipped.
 3. If no edge answers, the provider returns to the one it started from and reports it.
 
-The choice is stored in `~/.pi/agent/a6api-endpoint.json` (`{ baseUrl, primary, since, reason, manual? }`), which is separate from `a6api.json` so a machine switch never rewrites your config. The file is written first and the provider re-registration is best-effort: a switch can land after pi replaced the extension runtime (`/reload`, session switch), where pi kills the process for any call on the old object. In that case the decision is kept and applied on the next start, and the status line says so. A remembered switch wins over `baseUrl` until either `/a6api endpoint reset` clears it, or `baseUrl` in the config changes, which retires the stale state. At startup the primary is probed once (a plain `GET /api/status`, 5 s timeout): if it answers, the provider returns to it, otherwise it keeps the working edge. An edge pinned by hand (`/a6api endpoint <n|url>`) is exempt — it is the user's choice, so the probe leaves it alone and only a reset moves it. While a switch is active the footer status carries the host, e.g. `A6 $1.00/$5.00 200k · cf.a6api.net`.
+The choice is stored in `~/.pi/agent/a6api-endpoint.json` (`{ baseUrl, primary, since, reason, manual? }`), which is separate from `a6api.json` so a machine switch never rewrites your config. The file is written first and the provider re-registration is best-effort: a switch can land after pi replaced the extension runtime (`/reload`, session switch), where pi kills the process for any call on the old object. In that case the decision is kept and applied on the next start, and the status line says so. A remembered switch wins over `baseUrl` until either `/a6api endpoint reset` clears it, or `baseUrl` in the config changes, which retires the stale state. At startup the primary is probed once (a plain `GET /api/status`, 5 s timeout): if it answers, the provider returns to it, otherwise it keeps the working edge. An edge pinned by hand (`/a6api endpoint <n|url>`) is exempt — it is the user's choice, so the probe leaves it alone and only a reset moves it. While a switch is active the footer status carries the host, e.g. `A6 $2.56 · cf.a6api.net`.
 
 ## Where the numbers come from
 
@@ -206,6 +207,7 @@ The payload itself has two halves, because A6API publishes less than AnyModel in
 
 - `models` — `GET /v1/models` (needs the key): what this token may call, with the endpoint types the gateway exposes per model;
 - `pricing` — `GET /api/pricing` (public): ratios, groups, vendors, long-context tiers, per-call prices.
+- `balance` — `GET /v1/user/balance` (relay key): available balance, refreshed with a 15 s minimum interval and after every paid turn.
 
 Both are fetched together and stored as one payload `{ models, pricing }`, then joined here; a model listed by only one of them still appears, with the missing half marked as unknown.
 

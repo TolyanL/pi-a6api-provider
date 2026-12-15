@@ -82,6 +82,17 @@ const payloads = {
 	status: JSON.parse(readFileSync(`${fixtures}/status.json`, "utf8")),
 	free: JSON.parse(readFileSync(`${fixtures}/free.json`, "utf8")),
 	image: JSON.parse(readFileSync(`${fixtures}/image-generation.json`, "utf8")),
+	balance: JSON.parse(readFileSync(`${fixtures}/balance.json`, "utf8")),
+};
+
+// Balance requests happen on every session start and model turn; serve them
+// from a fixture unless a test replaces fetch with its own stub.
+const nativeFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+	if (String(url).endsWith("/v1/user/balance") || String(url).endsWith("/user/balance")) {
+		return new Response(JSON.stringify(payloads.balance), { status: 200, headers: { "content-type": "application/json" } });
+	}
+	return nativeFetch(url, init);
 };
 
 const catalog = await jiti.import(`${here}/catalog.ts`);
@@ -89,6 +100,7 @@ const endpoints = await jiti.import(`${here}/endpoints.ts`);
 const free = await jiti.import(`${here}/free.ts`);
 const pricing = await jiti.import(`${here}/pricing.ts`);
 const config = await jiti.import(`${here}/config.ts`);
+const balance = await jiti.import(`${here}/balance.ts`);
 const estimate = await jiti.import(`${here}/estimate.ts`);
 const info = await jiti.import(`${here}/info.ts`);
 const picker = await jiti.import(`${here}/picker.ts`);
@@ -161,6 +173,50 @@ const near = (name, actual, expected) => check(name, Math.abs(actual - expected)
 			.cost.input,
 		0,
 	);
+}
+
+// ─── balance ─────────────────────────────────────────────────────────
+{
+	check("balance url keeps /v1", balance.balanceUrl("https://a6api666.top/v1"), "https://a6api666.top/v1/user/balance");
+	check("balance url adds /v1", balance.balanceUrl("https://a6api666.top"), "https://a6api666.top/v1/user/balance");
+	check("balance parses the bare payload", balance.parseBalance(payloads.balance), {
+		amount: 2.564232,
+		unlimited: true,
+	});
+	check("balance parses the data envelope", balance.parseBalance({ data: { total_available: 0 } }), {
+		amount: 0,
+		unlimited: false,
+	});
+	check("balance rejects garbage", balance.parseBalance({ nope: true }), undefined);
+	check("balance rejects null", balance.parseBalance(null), undefined);
+
+	const calls = [];
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = async (url, init) => {
+		calls.push({ url: String(url), auth: init?.headers?.Authorization });
+		return new Response(JSON.stringify(payloads.balance), { status: 200, headers: { "content-type": "application/json" } });
+	};
+	try {
+		const fetched = await balance.fetchBalance("sk-test", "https://a6api666.top/v1");
+		check("balance fetch requests the balance endpoint", calls[0].url, "https://a6api666.top/v1/user/balance");
+		check("balance fetch sends the relay key", calls[0].auth, "Bearer sk-test");
+		check("balance fetch returns the amount", fetched.amount, 2.564232);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+
+	globalThis.fetch = async () => new Response("nope", { status: 401 });
+	try {
+		let failed = false;
+		try {
+			await balance.fetchBalance("sk-test", "https://a6api666.top/v1");
+		} catch {
+			failed = true;
+		}
+		ok("balance fetch rejects an auth error", failed);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
 }
 
 // ─── estimates ───────────────────────────────────────────────────────
@@ -1435,7 +1491,15 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	const ctx = makeCtx();
 	await handlers.get("session_start")[0]({ type: "session_start" }, ctx);
 	check("status key", ctx.statuses.at(-1)[0], "pi-a6api");
-	check("status shows price and context", ctx.statuses.at(-1)[1], "A6 $1.00/$1.00 400k");
+	ok(
+		"status shows the account balance",
+		await waitFor(() => ctx.statuses.some(([key, value]) => key === "pi-a6api" && value === "A6 $2.56")),
+	);
+	check("status drops the per-model price and context", ctx.statuses.at(-1)[1], "A6 $2.56");
+
+	const cachedCtx = makeCtx();
+	await handlers.get("model_select")[0]({ type: "model_select" }, cachedCtx);
+	check("model_select repaints the cached balance", cachedCtx.statuses.at(-1)[1], "A6 $2.56");
 	ok("startup refresh went through the registry", ctx.refreshCalls.length >= 1);
 	check("refresh requests this provider", ctx.refreshCalls[0].providers, ["a6api"]);
 	ok(
