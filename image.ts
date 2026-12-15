@@ -170,7 +170,7 @@ export async function generateImage(
 export function registerImageTool(pi: ExtensionAPI): void {
 	pi.registerTool(
 		defineTool({
-			name: "generate_image",
+			name: "a6api_generate_image",
 			label: "Generate image",
 			description:
 				"Generate one image with an A6API image model. Uses the A6API Images endpoint for image-generation models and chat completions for Gemini image models such as nano-banana-3. Use an exact model ID from the A6API image catalog.",

@@ -955,7 +955,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	const provider = providers.find((entry) => entry.id === "a6api");
 	const freeProvider = providers.find((entry) => entry.id === "a6api-free");
 	ok("free provider registered next to the paid one", freeProvider !== undefined);
-	ok("image generation tool registered", tools.has("generate_image"));
+	ok("image generation tool registered", tools.has("a6api_generate_image"));
 	check("free provider base url", freeProvider.baseUrl, "https://a6api666.top/v1");
 	check("provider id", provider.id, "a6api");
 	check("provider base url", provider.baseUrl, "https://a6api666.top/v1");
@@ -1079,7 +1079,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	process.env.PI_A6API_CONFIG = previousDirConfig;
 
 	const { tools } = await buildExt();
-	const tool = tools.get("generate_image");
+	const tool = tools.get("a6api_generate_image");
 	const ctx = makeCtx();
 	const originalFetch = globalThis.fetch;
 	const requests = [];
@@ -1246,7 +1246,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	catalog.setCatalog(joined, Date.now() - 5000);
 
 	const { tools: emptyTools } = await buildExt();
-	const emptyTool = emptyTools.get("generate_image");
+	const emptyTool = emptyTools.get("a6api_generate_image");
 	let unexpectedRequests = 0;
 	let emptyMessage;
 	globalThis.fetch = async () => {
@@ -1280,7 +1280,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 // Gemini image models are served through chat completions.
 {
 	const { tools } = await buildExt();
-	const tool = tools.get("generate_image");
+	const tool = tools.get("a6api_generate_image");
 	const ctx = makeCtx();
 	const originalFetch = globalThis.fetch;
 	const imageBase = joined.models.find((model) => model.id === "gemini-3.1-flash-image");
