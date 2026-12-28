@@ -1,6 +1,6 @@
 {
   "name": "pi-a6api-provider",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "A6API provider, image generation and editing tools, and model catalog browser for Pi",
   "keywords": [
     "pi-package",

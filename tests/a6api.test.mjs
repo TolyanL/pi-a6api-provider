@@ -390,9 +390,14 @@ check("prettyName qwen", catalog.prettyName("qwen3.8-max"), "Qwen3.8 Max");
 	check("no levels from the stub resolver", model.compat.supportsReasoningEffort, false);
 	check("no level map without a catalog entry", model.thinkingLevelMap, undefined);
 	check("image input for vision models", model.input, ["text", "image"]);
+	check("gateway input limits keep requests under the 413 body cap", model.inputLimits, {
+		maxRequestBytes: 1024 * 1024,
+		images: { resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 512 * 1024, jpegQuality: 80 } },
+	});
 
 	const textOnly = catalog.toModel(byId.get("pricing-only-model"), "https://a6api666.top/v1");
 	check("text-only input", textOnly.input, ["text"]);
+	check("text-only models still shrink images before they enter history", textOnly.inputLimits.images.resize.maxBytes, 512 * 1024);
 
 	const claudeModel = catalog.toModel(claude, "https://a6api666.top/v1");
 	check("detail labels a config override", info.describeLines(claude).join("\n").includes("(a6api.json)"), true);
@@ -961,6 +966,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	check("provider id", provider.id, "a6api");
 	check("provider base url", provider.baseUrl, "https://a6api666.top/v1");
 	check("provider lists chat models only", provider.getModels().length, 4);
+	check("registered models carry the gateway image resize cap", provider.getModels()[0].inputLimits?.images?.resize?.maxBytes, 512 * 1024);
 	check("registered model ids", provider.getModels().map((model) => model.id), [
 		"gpt-5.2",
 		"claude-sonnet-5",

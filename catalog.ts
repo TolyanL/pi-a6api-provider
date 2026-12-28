@@ -46,6 +46,10 @@ export const ENV_VARS = ["A6API_API_KEY", "A6API_KEY"] as const;
 
 const API = "openai-completions" as const;
 const FETCH_TIMEOUT_MS = 20_000;
+// A6API's gateway rejects oversized chat requests with HTTP 413. Keep images
+// well below 1 MiB once base64-encoded so text, tools, and history still fit.
+const GATEWAY_MAX_REQUEST_BYTES = 1024 * 1024;
+const GATEWAY_IMAGE_RESIZE = { maxWidth: 2000, maxHeight: 2000, maxBytes: 512 * 1024, jpegQuality: 80 };
 const DEFAULT_TTL_MS = 60 * 60 * 1000;
 const SNAPSHOT_VERSION = 1;
 
@@ -357,6 +361,10 @@ export function toModel(
 		contextWindow: entry.contextWindow,
 		maxTokens: entry.maxTokens,
 		compat,
+		inputLimits: {
+			maxRequestBytes: GATEWAY_MAX_REQUEST_BYTES,
+			images: { resize: { ...GATEWAY_IMAGE_RESIZE } },
+		},
 	};
 	if (entry.thinkingLevels) model.thinkingLevelMap = { ...entry.thinkingLevels };
 	return model;
