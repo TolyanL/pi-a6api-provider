@@ -5,11 +5,11 @@
 
 An [A6API](https://a6api.vip) provider and model browser for [Pi](https://pi.dev). A6API is an OpenAI-compatible model gateway — a new-api fork that fans out to OpenAI, Anthropic, Google, DeepSeek, Moonshot, Zhipu, Qwen, xAI, and others.
 
-The extension adds provider support, image generation, and model browsing:
+The extension adds provider support, image generation and editing, and model browsing:
 
 1. **Provider `a6api`** with a catalog discovered from the gateway, so its models appear in `/model`, `Ctrl+P` and `/models` like a built-in provider, with real prices in `/session` and the account balance in the footer.
 2. **Provider `a6api-free`** for the free-token offer: active free models (currently `gpt-6.2-sol`) with a zero price, discovered from the public offer endpoint and served with your free key.
-3. **Image generation**: `a6api_generate_image` calls A6API's OpenAI Images endpoint or chat completions for Gemini image models (such as `nano-banana-3`) and returns generated images directly to Pi.
+3. **Image generation and editing**: `a6api_generate_image` calls A6API's OpenAI Images endpoint or chat completions for Gemini image models (such as `nano-banana-3`), and `a6api_edit_image` edits existing images through the Images edits endpoint or chat completions. Both return images directly to Pi and save them to disk.
 4. **Model info**: `/a6api` opens a searchable model browser — price per million tokens, cache prices, long-context tiers, context/output limits, thinking levels, vendor, gateway groups, and per-call prices for image/video models.
 
 ## Features
@@ -97,11 +97,13 @@ The catalog snapshot is built by the first session (a background refresh at sess
 
 Picker keys: `↑↓` move, `⏎` use model, `esc` close, typing filters, `tab` cycles sort (name / cheapest / largest context), `ctrl+r` refreshes.
 
-Image models are available through `a6api_generate_image`; video and embedding models remain browse-only. The image tool selects the only available model automatically, or lists available image model IDs and per-call prices when you have multiple. Choose an exact ID to generate one image. Optional `size` and `quality` parameters are passed to OpenAI Images models; Gemini image models accept `aspect_ratio` (for example `16:9`) and `image_size` (`1K`, `2K`, `4K`, or model-dependent `8K`) through `google.image_config`. The tool requests `b64_json` responses and downloads URL responses (including ranged downloads for slow hosts) so Pi can display generated images inline, and uses the normal A6API key (`/login`, `A6API_API_KEY`, or `A6API_KEY`).
+Image models are available through `a6api_generate_image` and `a6api_edit_image`; video and embedding models remain browse-only. Both tools select the only available model automatically, or list available image model IDs and per-call prices when you have multiple. Choose an exact ID to generate or edit. Optional `size` and `quality` parameters are passed to OpenAI Images models; Gemini image models accept `aspect_ratio` (for example `16:9`) and `image_size` (`1K`, `2K`, `4K`, or model-dependent `8K`) through `google.image_config`. The tools request `b64_json` responses and download URL responses (including ranged downloads for slow hosts) so Pi can display images inline, and use the normal A6API key (`/login`, `A6API_API_KEY`, or `A6API_KEY`).
 
-Every generated image is also written to disk, `~/Pictures` by default, as `<YYYYMMDD-HHMMSS>-<model>.png` (the extension follows the real image format). Point it elsewhere with `imageDir` in `a6api.json` (`~` is expanded) or the `PI_A6API_IMAGE_DIR` environment variable, which wins over the config. A failed write never loses the image: it is still returned inline and the result says where it could not be saved.
+`a6api_edit_image` takes one or more source `images` as local file paths, `https` URLs, or base64 image data URLs. Image-generation models send them as JSON to `/v1/images/edits` (with optional `mask` for inpainting where the model supports it); chat-only Gemini models send text and image blocks to chat completions. Local files are read and encoded as data URLs, so keep each under 20 MiB and use PNG, JPEG, WebP, or GIF. Editing follows the same model selection and output rules as generation.
 
-For example, ask Pi to create a cinematic image of a red fox in a snowy pine forest. With more than one image model, run `a6api_generate_image` with your chosen model ID from the available-model list. For Gemini image models, `nano-banana-3` accepts `aspect_ratio: "16:9"` and `image_size: "2K"`. Image generation makes a paid API request; the tool submits it once and never retries it automatically.
+Every generated or edited image is also written to disk, `~/Pictures` by default, as `<YYYYMMDD-HHMMSS>-<model>.png` (the extension follows the real image format). Point it elsewhere with `imageDir` in `a6api.json` (`~` is expanded) or the `PI_A6API_IMAGE_DIR` environment variable, which wins over the config. A failed write never loses the image: it is still returned inline and the result says where it could not be saved.
+
+For example, ask Pi to create a cinematic image of a red fox in a snowy pine forest, or to edit that saved image into a watercolor version. With more than one image model, run `a6api_generate_image` or `a6api_edit_image` with your chosen model ID from the available-model list. For Gemini image models, `nano-banana-3` accepts `aspect_ratio: "16:9"` and `image_size: "2K"`. Image generation and editing make paid API requests; the tools submit once and never retry automatically.
 
 For the paid provider the footer status shows the account balance (`A6 $2.56`), read from `GET /v1/user/balance` with the relay key; it starts as `A6 $…` until the first answer arrives. The free provider keeps `A6F free · 100/day 400k`, with `· check in` or `· limit reached` after the matching free-key error. Pi's own cost accounting still uses the catalog prices, so the session cost is A6API's price, not the upstream vendor's list price.
 
@@ -131,7 +133,7 @@ Optional `~/.pi/agent/a6api.json`, re-read on every refresh:
 | `baseUrl` | Primary endpoint, e.g. a mirror gateway (`https://a6api666.top/v1`); the default |
 | `failover` | Rotate to the next edge when requests cannot reach the gateway. Default: `true` |
 | `failoverAfter` | Unreachable answers in a row before rotating. Default: `3` |
-| `imageDir` | Where `a6api_generate_image` saves files; `~` is expanded. Default: `~/Pictures` |
+| `imageDir` | Where `a6api_generate_image` and `a6api_edit_image` save files; `~` is expanded. Default: `~/Pictures` |
 | `hidden` | Ids that are never registered with Pi |
 | `models.<id>.name` | Display name |
 | `models.<id>.contextWindow` | Context window, overrides the estimate |
@@ -259,7 +261,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 - Context windows and output limits are estimates — the gateway does not publish them, so the resolution chain above can be wrong for a newer or rarer model.
 - Thinking levels are inherited from pi's catalog, so they describe the upstream model, not the route: the gateway may serve a request from a provider that clamps or ignores `reasoning_effort`, and the extension cannot see which one answered.
 - Prices are `default`-group prices; a special-group token pays less, and the extension cannot see the group.
-- Image, video, and embedding models cannot be selected as the session model; image models are callable through `a6api_generate_image`.
+- Image, video, and embedding models cannot be selected as the session model; image models are callable through `a6api_generate_image` and `a6api_edit_image`.
 - The daily free-token check-in is manual: without a website session the extension cannot check in for you, and it cannot read your own per-account usage counters — it shows the public offer limits and reacts to the gateway's free-key errors.
 - The browser is TUI-only; `/a6api list` and `/a6api <model>` still work as plain text elsewhere.
 
@@ -274,8 +276,9 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 | `config.ts` | `~/.pi/agent/a6api.json` and the effective endpoint |
 | `endpoints.ts` | `api_info` edges, failover state, unreachable classification |
 | `free.ts` | `GET /api/free-token/public` parsing, free offer snapshot, `a6api-free` model definitions |
-| `image.ts` | `a6api_generate_image` tool, model selection, and image request routing |
-| `image-store.ts` | Image directory resolution and saving generated files |
+| `image.ts` | `a6api_generate_image` and `a6api_edit_image` tools, model selection, and image request routing |
+| `image-input.ts` | Edit source and mask validation; local files become data URLs |
+| `image-store.ts` | Image directory resolution and saving generated/edited files |
 | `image-client.ts` | Image HTTP requests, response validation, and ranged downloads |
 | `image-parse.ts` | Chat-completion image extraction |
 | `info.ts` | Summary, table, and detail text |
@@ -288,7 +291,7 @@ Requests are sent with `max_tokens` (not `max_completion_tokens`), which every u
 npm test    # node tests/a6api.test.mjs
 ```
 
-The harness loads the extension through Pi's own `jiti`, uses fixture payloads and a stubbed fetch instead of the network, and sandboxes the agent dir in `/tmp`. Image-tool checks read `tests/fixtures/image-generation.json` and cover the Images endpoint, Gemini chat-completion responses, ranged downloads, and saving into a temp `PI_A6API_IMAGE_DIR`; they never call an image model and never write into the real `~/Pictures`. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the free offer payload and snapshot, the zero-priced `a6api-free` provider and its refresh, free-key error diagnostics, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
+The harness loads the extension through Pi's own `jiti`, uses fixture payloads and a stubbed fetch instead of the network, and sandboxes the agent dir in `/tmp`. Image-tool checks read `tests/fixtures/image-generation.json` and cover the Images generation and edits endpoints, file/URL/data-URL edit inputs and masks, Gemini chat-completion responses, ranged downloads, and saving into a temp `PI_A6API_IMAGE_DIR`; they never call an image model and never write into the real `~/Pictures`. It covers ratio math, tiers, per-call models, the `/v1/models` + `/api/pricing` + `/api/status` join, config overrides, model definitions, snapshot round-trip, the free offer payload and snapshot, the zero-priced `a6api-free` provider and its refresh, free-key error diagnostics, the provider refresh (against a stubbed `fetch`), edge parsing and rotation, the three-strike failover end to end (success resets it, `401`/`429` never rotate, a dead candidate is skipped, an exhausted rotation restores the previous edge), the command handlers, and the picker/text view input handling.
 
 ## License
 

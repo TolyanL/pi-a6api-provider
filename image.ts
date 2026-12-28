@@ -12,12 +12,18 @@ import {
 	type GeneratedImage,
 	type ImageOptions,
 } from "./image-client.ts";
+import { prepareImageInput } from "./image-input.ts";
 import { extractChatImageRef } from "./image-parse.ts";
 import { saveImage } from "./image-store.ts";
 
 const IMAGE_TIMEOUT_MS = 300_000;
 const MAX_PROMPT_LENGTH = 10_000;
 const AVAILABLE_ENDPOINTS = ["image-generation", "openai"];
+
+export interface ImageEditOptions extends ImageOptions {
+	images: string[];
+	mask?: string;
+}
 
 function availableModels(): CatalogModel[] {
 	return getCatalog().filter(
@@ -39,6 +45,33 @@ function usesChatEndpoint(model: CatalogModel | undefined): boolean {
 	return model !== undefined && !model.endpoints.includes("image-generation") && model.endpoints.includes("openai");
 }
 
+function normalizePrompt(prompt: string): string {
+	const trimmed = prompt.trim();
+	if (!trimmed) throw new Error("Image prompt cannot be empty.");
+	if (trimmed.length > MAX_PROMPT_LENGTH) throw new Error(`Image prompt cannot exceed ${MAX_PROMPT_LENGTH} characters.`);
+	return trimmed;
+}
+
+type ModelChoice =
+	| { selected: CatalogModel }
+	| { content: Array<{ type: "text"; text: string }>; details: { availableModels: string[] } };
+
+function selectImageModel(requested: string | undefined): ModelChoice {
+	const models = availableModels();
+	if (!requested && models.length > 1) {
+		return {
+			content: [{ type: "text", text: modelList() }],
+			details: { availableModels: models.map((model) => model.id) },
+		};
+	}
+	const selected = requested ? models.find((model) => model.id === requested) : models[0];
+	if (!selected) {
+		const listed = modelList();
+		throw new Error(requested ? `Unknown or unavailable A6API image model "${requested}".\n${listed}` : listed);
+	}
+	return { selected };
+}
+
 function chatImageConfig(options: ImageOptions): Record<string, string> | undefined {
 	const config: Record<string, string> = {};
 	if (options.aspect_ratio?.trim()) config.aspect_ratio = options.aspect_ratio.trim();
@@ -46,17 +79,27 @@ function chatImageConfig(options: ImageOptions): Record<string, string> | undefi
 	return Object.keys(config).length > 0 ? config : undefined;
 }
 
-async function generateViaChat(
+function chatContent(prompt: string, imageUrls: readonly string[]): unknown {
+	if (imageUrls.length === 0) return prompt;
+	return [
+		{ type: "text", text: prompt },
+		...imageUrls.map((url) => ({ type: "image_url", image_url: { url } })),
+	];
+}
+
+async function requestViaChat(
 	model: string,
 	prompt: string,
 	options: ImageOptions,
 	baseUrl: string,
 	headers: Record<string, string>,
 	signal: AbortSignal | undefined,
+	imageUrls: readonly string[] = [],
+	timeoutMessage = "A6API image generation timed out after 5 minutes.",
 ) {
 	const body: Record<string, unknown> = {
 		model,
-		messages: [{ role: "user", content: prompt }],
+		messages: [{ role: "user", content: chatContent(prompt, imageUrls) }],
 	};
 	const config = chatImageConfig(options);
 	if (config) body.google = { image_config: config };
@@ -67,7 +110,7 @@ async function generateViaChat(
 		body,
 		signal,
 		IMAGE_TIMEOUT_MS,
-		"A6API image generation timed out after 5 minutes.",
+		timeoutMessage,
 	);
 	const ref = extractChatImageRef(payload);
 	if (!ref) {
@@ -80,15 +123,8 @@ async function generateViaChat(
 	return imageFromBase64(ref.data, ref.mimeType, "chat");
 }
 
-async function generateViaImages(
-	model: string,
-	prompt: string,
-	options: ImageOptions,
-	baseUrl: string,
-	headers: Record<string, string>,
-	signal: AbortSignal | undefined,
-) {
-	const body = {
+function imagesBody(model: string, prompt: string, options: ImageOptions): Record<string, unknown> {
+	return {
 		model,
 		prompt,
 		n: 1,
@@ -96,14 +132,9 @@ async function generateViaImages(
 		...(options.size?.trim() ? { size: options.size.trim() } : {}),
 		...(options.quality?.trim() ? { quality: options.quality.trim() } : {}),
 	};
-	const payload = await requestImagePayload(
-		`${baseUrl}/images/generations`,
-		headers,
-		body,
-		signal,
-		IMAGE_TIMEOUT_MS,
-		"A6API image generation timed out after 5 minutes.",
-	);
+}
+
+async function parseImagesPayload(payload: unknown, signal: AbortSignal | undefined): Promise<GeneratedImage> {
 	const result = asRecord(asArray(asRecord(payload)?.data)[0]);
 	const revisedPrompt = asString(result?.revised_prompt);
 	const image = asString(result?.b64_json);
@@ -113,21 +144,66 @@ async function generateViaImages(
 	throw new Error("A6API returned no image data or download URL.");
 }
 
+async function generateViaImages(
+	model: string,
+	prompt: string,
+	options: ImageOptions,
+	baseUrl: string,
+	headers: Record<string, string>,
+	signal: AbortSignal | undefined,
+) {
+	const payload = await requestImagePayload(
+		`${baseUrl}/images/generations`,
+		headers,
+		imagesBody(model, prompt, options),
+		signal,
+		IMAGE_TIMEOUT_MS,
+		"A6API image generation timed out after 5 minutes.",
+	);
+	return parseImagesPayload(payload, signal);
+}
+
+async function editViaImages(
+	model: string,
+	prompt: string,
+	options: ImageEditOptions,
+	imageUrls: readonly string[],
+	mask: string | undefined,
+	baseUrl: string,
+	headers: Record<string, string>,
+	signal: AbortSignal | undefined,
+) {
+	const body = {
+		...imagesBody(model, prompt, options),
+		...(imageUrls.length === 1 ? { image: imageUrls[0] } : { images: [...imageUrls] }),
+		...(mask ? { mask } : {}),
+	};
+	const payload = await requestImagePayload(
+		`${baseUrl}/images/edits`,
+		headers,
+		body,
+		signal,
+		IMAGE_TIMEOUT_MS,
+		"A6API image editing timed out after 5 minutes.",
+	);
+	return parseImagesPayload(payload, signal);
+}
+
 /** Write the file, then return it both inline and as a saved path. */
-function finishImage(model: string, image: GeneratedImage) {
+function finishImage(model: string, image: GeneratedImage, verb = "Generated") {
 	let path: string | undefined;
 	let saveError: string | undefined;
 	try {
 		path = saveImage(model, image.bytes, image.mimeType);
 	} catch (error) {
 		saveError = error instanceof Error ? error.message : String(error);
-		console.warn(`[a6api] could not save the generated image: ${saveError}`);
+		console.warn(`[a6api] could not save the ${verb.toLowerCase()} image: ${saveError}`);
 	}
 	const described = image.revisedPrompt ? ` Revised prompt: ${image.revisedPrompt}` : "";
 	const saved = path ? ` Saved to ${path}.` : ` Not saved to disk: ${saveError}`;
 	return {
 		content: [
-			{ type: "text" as const, text: `Generated image with ${model}.${saved}${described}` },
+			{ type: "text" as const, text: `${verb} image with ${model}.${saved}${described}` },
 			{ type: "image" as const, data: Buffer.from(image.bytes).toString("base64"), mimeType: image.mimeType },
 		],
 		details: {
@@ -143,6 +219,14 @@ function finishImage(model: string, image: GeneratedImage) {
 	};
 }
 
+async function imageAuth(ctx: ExtensionToolContext): Promise<{ apiKey: string; baseUrl: string; headers: Record<string, string> }> {
+	const auth = await ctx.modelRegistry.getProviderAuth("a6api");
+	const apiKey = auth?.auth.apiKey;
+	if (!apiKey) throw new Error("A6API API key is missing. Sign in with /login or set A6API_API_KEY.");
+	const baseUrl = (auth.auth.baseUrl ?? resolveBaseUrl(loadConfig())).replace(/\/+$/, "");
+	return { apiKey, baseUrl, headers: buildImageHeaders(auth.auth.headers, apiKey) };
+}
+
 export async function generateImage(
 	model: string,
 	prompt: string,
@@ -150,21 +234,48 @@ export async function generateImage(
 	signal: AbortSignal | undefined,
 	ctx: ExtensionToolContext,
 ) {
-	const trimmed = prompt.trim();
-	if (!trimmed) throw new Error("Image prompt cannot be empty.");
-	if (trimmed.length > MAX_PROMPT_LENGTH) throw new Error(`Image prompt cannot exceed ${MAX_PROMPT_LENGTH} characters.`);
+	const trimmed = normalizePrompt(prompt);
 	if (signal?.aborted) throw new Error("Image generation was cancelled.");
 
-	const auth = await ctx.modelRegistry.getProviderAuth("a6api");
-	const apiKey = auth?.auth.apiKey;
-	if (!apiKey) throw new Error("A6API API key is missing. Sign in with /login or set A6API_API_KEY.");
-	const baseUrl = (auth.auth.baseUrl ?? resolveBaseUrl(loadConfig())).replace(/\/+$/, "");
-	const headers = buildImageHeaders(auth.auth.headers, apiKey);
-
+	const { apiKey, baseUrl, headers } = await imageAuth(ctx);
 	const image = usesChatEndpoint(getCatalogModel(model))
-		? await generateViaChat(model, trimmed, options, baseUrl, headers, signal)
+		? await requestViaChat(model, trimmed, options, baseUrl, headers, signal)
 		: await generateViaImages(model, trimmed, options, baseUrl, headers, signal);
 	return finishImage(model, image);
+}
+
+export async function editImage(
+	model: string,
+	prompt: string,
+	options: ImageEditOptions,
+	signal: AbortSignal | undefined,
+	ctx: ExtensionToolContext,
+) {
+	const trimmed = normalizePrompt(prompt);
+	if (!options.images || options.images.length === 0) throw new Error("At least one source image is required.");
+	const chat = usesChatEndpoint(getCatalogModel(model));
+	if (chat && options.mask?.trim()) {
+		throw new Error("Mask editing is only supported by A6API Images models; choose an image-generation model or omit mask.");
+	}
+	if (signal?.aborted) throw new Error("Image editing was cancelled.");
+
+	const imageUrls = await Promise.all(options.images.map((image) => prepareImageInput(image, "image")));
+	const mask = options.mask?.trim() ? await prepareImageInput(options.mask, "mask") : undefined;
+
+	const { apiKey, baseUrl, headers } = await imageAuth(ctx);
+	const image = chat
+		? await requestViaChat(
+				model,
+				trimmed,
+				options,
+				baseUrl,
+				headers,
+				signal,
+				imageUrls,
+				"A6API image editing timed out after 5 minutes.",
+			)
+		: await editViaImages(model, trimmed, options, imageUrls, mask, baseUrl, headers, signal);
+	return finishImage(model, image, "Edited");
 }
 
 export function registerImageTool(pi: ExtensionAPI): void {
@@ -188,21 +299,48 @@ export function registerImageTool(pi: ExtensionAPI): void {
 				),
 			}),
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-				const prompt = params.prompt.trim();
-				if (!prompt) throw new Error("Image prompt cannot be empty.");
-				if (prompt.length > MAX_PROMPT_LENGTH) throw new Error(`Image prompt cannot exceed ${MAX_PROMPT_LENGTH} characters.`);
+				const prompt = normalizePrompt(params.prompt);
+				const choice = selectImageModel(params.model);
+				if (!("selected" in choice)) return choice;
+				return generateImage(choice.selected.id, prompt, params, signal, ctx);
+			},
+		}),
+	);
 
-				const models = availableModels();
-				if (!params.model && models.length > 1) {
-					return { content: [{ type: "text", text: modelList() }], details: { availableModels: models.map((model) => model.id) } };
-				}
-				const selected = params.model ? models.find((model) => model.id === params.model) : models[0];
-				if (!selected) {
-					const listed = modelList();
-					throw new Error(params.model ? `Unknown or unavailable A6API image model "${params.model}".\n${listed}` : listed);
-				}
-
-				return generateImage(selected.id, prompt, params, signal, ctx);
+	pi.registerTool(
+		defineTool({
+			name: "a6api_edit_image",
+			label: "Edit image",
+			description:
+				"Edit one or more existing images with an A6API image model. Source images may be local file paths, https URLs, or image data URLs. Uses the A6API Images edits endpoint for image-generation models and chat completions for chat-only Gemini image models. Use an exact model ID from the A6API image catalog.",
+			promptSnippet: "Edit an image with an A6API image model",
+			parameters: Type.Object({
+				prompt: Type.String({ description: "Instructions describing how to edit the source image or images." }),
+				images: Type.Array(Type.String(), {
+					minItems: 1,
+					description: "Source images to edit: local file paths, https URLs, or base64 image data URLs.",
+				}),
+				model: Type.Optional(Type.String({ description: "Exact A6API image model ID. Omit when only one image model is available." })),
+				mask: Type.Optional(
+					Type.String({
+						description: "Optional inpainting mask as a local file path, https URL, or data URL (Images models only).",
+					}),
+				),
+				size: Type.Optional(Type.String({ description: "Optional size for OpenAI Images models, for example 1024x1024." })),
+				quality: Type.Optional(Type.String({ description: "Optional quality for OpenAI Images models, for example standard or hd." })),
+				aspect_ratio: Type.Optional(
+					Type.String({ description: "Optional aspect ratio for Gemini image models, for example 1:1 or 16:9." }),
+				),
+				image_size: Type.Optional(
+					Type.String({ description: "Optional resolution for Gemini image models: 1K, 2K, 4K, or 8K (model-dependent)." }),
+				),
+			}),
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				const prompt = normalizePrompt(params.prompt);
+				if ((params.images ?? []).length === 0) throw new Error("At least one source image is required.");
+				const choice = selectImageModel(params.model);
+				if (!("selected" in choice)) return choice;
+				return editImage(choice.selected.id, prompt, params, signal, ctx);
 			},
 		}),
 	);

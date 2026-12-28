@@ -62,7 +62,7 @@ export interface A6ApiConfig {
 	failover?: boolean;
 	/** Unreachable answers in a row before rotating. Default: 3. */
 	failoverAfter?: number;
-	/** Where generated images are written; `~/Pictures` when unset. `PI_A6API_IMAGE_DIR` wins. */
+	/** Where generated and edited images are written; `~/Pictures` when unset. `PI_A6API_IMAGE_DIR` wins. */
 	imageDir?: string;
 	/** Ids that should never be registered, e.g. models the gateway lists but rejects. */
 	hidden: string[];

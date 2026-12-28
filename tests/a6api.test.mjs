@@ -956,6 +956,7 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 	const freeProvider = providers.find((entry) => entry.id === "a6api-free");
 	ok("free provider registered next to the paid one", freeProvider !== undefined);
 	ok("image generation tool registered", tools.has("a6api_generate_image"));
+	ok("image editing tool registered", tools.has("a6api_edit_image"));
 	check("free provider base url", freeProvider.baseUrl, "https://a6api666.top/v1");
 	check("provider id", provider.id, "a6api");
 	check("provider base url", provider.baseUrl, "https://a6api666.top/v1");
@@ -1271,6 +1272,159 @@ function makeCtx({ model = { id: "gpt-5.2", provider: "a6api", contextWindow: 40
 		}
 		contains("missing A6API key is explained", missingKeyMessage, "A6API API key is missing");
 		check("missing key makes no API request", unexpectedRequests, 0);
+	} finally {
+		globalThis.fetch = originalFetch;
+		catalog.setCatalog(joined, Date.now() - 5000);
+	}
+}
+
+// Image editing uses the Images edits endpoint with file, URL, or data-URL inputs.
+{
+	const { tools } = await buildExt();
+	const tool = tools.get("a6api_edit_image");
+	const ctx = makeCtx();
+	const originalFetch = globalThis.fetch;
+	const requests = [];
+	const imageBytes = Buffer.from(payloads.image.data[0].b64_json, "base64");
+	const inputPath = `${TEST_AGENT}/input.png`;
+	writeFileSync(inputPath, imageBytes);
+	const inputDataUrl = `data:image/png;base64,${payloads.image.data[0].b64_json}`;
+	globalThis.fetch = async (url, options) => {
+		const target = String(url);
+		requests.push({ url: target, options, body: options?.body ? JSON.parse(options.body) : undefined });
+		if (target === "https://cdn.example/out.png") {
+			return new Response(imageBytes, { status: 200, headers: { "content-type": "image/png" } });
+		}
+		return new Response(JSON.stringify(payloads.image), { status: 200, headers: { "content-type": "application/json" } });
+	};
+	try {
+		const result = await tool.execute(
+			"edit-file",
+			{ prompt: " Turn the apple blue ", images: [inputPath], size: "1024x1024", quality: "hd" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const request = requests[0];
+		check("edit request targets the edits endpoint", request.url, "https://a6api666.top/v1/images/edits");
+		check("edit request payload", request.body, {
+			model: "gemini-3.1-flash-image",
+			prompt: "Turn the apple blue",
+			n: 1,
+			response_format: "b64_json",
+			size: "1024x1024",
+			quality: "hd",
+			image: inputDataUrl,
+		});
+		check("edit request uses bearer authentication", request.options.headers.Authorization, "Bearer test-key");
+		contains("edit result names the selected model", result.content[0].text, "Edited image with gemini-3.1-flash-image");
+		check("edit result includes inline image bytes", result.content[1], {
+			type: "image",
+			data: payloads.image.data[0].b64_json,
+			mimeType: "image/png",
+		});
+		ok("edited image is saved to disk", typeof result.details.path === "string" && existsSync(result.details.path));
+
+		const multiple = await tool.execute(
+			"edit-multiple",
+			{
+				prompt: "Combine them",
+				images: [inputDataUrl, "https://example.com/source.png"],
+				mask: inputPath,
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		check("multiple edit sources use the images array", requests[1].body.images, [inputDataUrl, "https://example.com/source.png"]);
+		check("single image field is omitted for multiple sources", "image" in requests[1].body, false);
+		check("mask is sent as a data URL", requests[1].body.mask, inputDataUrl);
+		contains("multiple edit result keeps revised prompt", multiple.content[0].text, "A small red apple on a white table");
+
+		const beforeInvalid = requests.length;
+		for (const [label, params, expected] of [
+			["empty source list", { prompt: "x", images: [] }, "At least one source image is required"],
+			["missing image file", { prompt: "x", images: [`${TEST_AGENT}/missing.png`] }, "Could not read the image file"],
+			["unsupported image file", { prompt: "x", images: [join(TEST_AGENT, "input.txt")] }, "not a supported PNG"],
+		]) {
+			try {
+				if (label === "unsupported image file") writeFileSync(params.images[0], "not an image");
+				await tool.execute(label, params, undefined, undefined, ctx);
+			} catch (error) {
+				contains(`${label} fails with a useful message`, error.message, expected);
+			}
+		}
+		check("invalid edit inputs make no API request", requests.length, beforeInvalid);
+
+		let unknownError;
+		try {
+			await tool.execute("edit-unknown", { prompt: "x", images: [inputPath], model: "missing-model" }, undefined, undefined, ctx);
+		} catch (error) {
+			unknownError = error.message;
+		}
+		contains("unknown edit model is rejected", unknownError, "Unknown or unavailable A6API image model");
+		check("unknown edit model makes no API request", requests.length, beforeInvalid);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+
+	// Chat-only Gemini models edit by sending image blocks in the chat message.
+	const chatModel = {
+		...joined.models.find((model) => model.id === "gemini-3.1-flash-image"),
+		id: "nano-banana-3",
+		name: "Nano Banana 3",
+		endpoints: ["openai"],
+		gatewayAvailable: true,
+	};
+	catalog.setCatalog({ models: [...joined.models, chatModel], groupRatio: 1 });
+	const chatRequests = [];
+	globalThis.fetch = async (url, options) => {
+		const target = String(url);
+		chatRequests.push({ url: target, options, body: options?.body ? JSON.parse(options.body) : undefined });
+		return new Response(
+			JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: `![image](${inputDataUrl})` } }] }),
+			{ status: 200, headers: { "content-type": "application/json" } },
+		);
+	};
+	try {
+		const chatResult = await tool.execute(
+			"edit-chat",
+			{ model: "nano-banana-3", prompt: "Make it blue", images: [inputPath], aspect_ratio: "16:9", image_size: "2K" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		check("chat edit targets chat completions", chatRequests[0].url, "https://a6api666.top/v1/chat/completions");
+		check("chat edit sends text and image blocks", chatRequests[0].body, {
+			model: "nano-banana-3",
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "Make it blue" },
+						{ type: "image_url", image_url: { url: inputDataUrl } },
+					],
+				},
+			],
+			google: { image_config: { aspect_ratio: "16:9", image_size: "2K" } },
+		});
+		check("chat edit result keeps the image route", chatResult.details.route, "chat");
+		check("chat edit returns inline image bytes", chatResult.content[1]?.data, payloads.image.data[0].b64_json);
+		const beforeMask = chatRequests.length;
+		let maskError;
+		try {
+			await tool.execute(
+				"edit-chat-mask",
+				{ model: "nano-banana-3", prompt: "x", images: [inputPath], mask: inputPath },
+				undefined,
+				undefined,
+				ctx,
+			);
+		} catch (error) {
+			maskError = error.message;
+		}
+		contains("chat edit rejects a mask", maskError, "Mask editing is only supported");
+		check("mask rejection makes no API request", chatRequests.length, beforeMask);
 	} finally {
 		globalThis.fetch = originalFetch;
 		catalog.setCatalog(joined, Date.now() - 5000);

@@ -10,7 +10,7 @@ export interface ImageOptions {
 const DOWNLOAD_REQUEST_TIMEOUT_MS = 30_000;
 const DOWNLOAD_CHUNK_BYTES = 16 * 1024;
 const DOWNLOAD_CONCURRENCY = 6;
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 24 * 1024 * 1024;
 const MAX_ERROR_BYTES = 1024 * 1024;
 const SUPPORTED_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -50,7 +50,7 @@ export function imageMimeType(value: string | undefined): string | undefined {
 	return mime && SUPPORTED_MIME_TYPES.has(mime) ? mime : undefined;
 }
 
-function sniffImageMime(bytes: Uint8Array): string | undefined {
+export function sniffImageMime(bytes: Uint8Array): string | undefined {
 	if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
 	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
 	if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";

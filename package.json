@@ -1,7 +1,7 @@
 {
   "name": "pi-a6api-provider",
-  "version": "1.7.0",
-  "description": "A6API provider, image generation tool, and model catalog browser for Pi",
+  "version": "1.8.0",
+  "description": "A6API provider, image generation and editing tools, and model catalog browser for Pi",
   "keywords": [
     "pi-package",
     "pi",
@@ -30,6 +30,7 @@
     "image.ts",
     "image-store.ts",
     "image-client.ts",
+    "image-input.ts",
     "image-parse.ts",
     "config.ts",
     "estimate.ts",
